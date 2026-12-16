@@ -2364,7 +2364,15 @@ static int cf_RequestShell(lua_State *L)
     if (G->cb.onOpenUrl && url[0]) G->cb.onOpenUrl(url);
     return 0;
 }
-static int cf_RequestVolumeUpdate(lua_State *L) { return 0; }
+static int cf_RequestVolumeUpdate(lua_State *L)
+{
+    const char *kind = optStr(L, 2);
+    if (G->cb.onVolumeUpdate && kind && kind[0]) {
+        std::string k = lowerAscii(kind);
+        G->cb.onVolumeUpdate(k);
+    }
+    return 0;
+}
 static int cf_SelectItem(lua_State *L) { return 0; }
 static int cf_SetLoadProc(lua_State *L) { return 0; }
 static int cf_SetSaveComment(lua_State *L) { return 0; }
@@ -2737,8 +2745,53 @@ static int ds_DeleteData(lua_State *L)
 static int ds_delete(lua_State *L) { return 0; }
 static int lsi_size(lua_State *L) { lua_pushinteger(L, 0); return 1; }
 static int mx_noop(lua_State *L) { return 0; }
-static int mx_getMasterVolume(lua_State *L) { lua_pushinteger(L, 100); return 1; }
-static int mx_getMasterMute(lua_State *L) { lua_pushboolean(L, 0); return 1; }
+static int mx_getMasterVolume(lua_State *L)
+{
+    int v = 100;
+    auto it = G->registry.find("MasterVolume");
+    if (it != G->registry.end()) v = it->second;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    lua_pushinteger(L, v);
+    return 1;
+}
+static int mx_setMasterVolume(lua_State *L)
+{
+    int v = (int)std::lround(optNum(L, 2, 100));
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    if (G->registry["MasterVolume"] != v) {
+        G->registry["MasterVolume"] = v;
+        G->registryDirty = true;
+    }
+    bool mute = false;
+    auto it = G->registry.find("MasterMute");
+    if (it != G->registry.end()) mute = it->second != 0;
+    if (G->cb.onMasterVolume) G->cb.onMasterVolume(v, mute);
+    return 0;
+}
+static int mx_getMasterMute(lua_State *L)
+{
+    bool mute = false;
+    auto it = G->registry.find("MasterMute");
+    if (it != G->registry.end()) mute = it->second != 0;
+    lua_pushboolean(L, mute);
+    return 1;
+}
+static int mx_setMasterMute(lua_State *L)
+{
+    bool mute = optBool(L, 2, false);
+    int mv = mute ? 1 : 0;
+    if (G->registry["MasterMute"] != mv) {
+        G->registry["MasterMute"] = mv;
+        G->registryDirty = true;
+    }
+    int vol = 100;
+    auto it = G->registry.find("MasterVolume");
+    if (it != G->registry.end()) vol = it->second;
+    if (G->cb.onMasterVolume) G->cb.onMasterVolume(vol, mute);
+    return 0;
+}
 
 static int ll_onGameSpeedChanged(lua_State *L)
 {
@@ -2905,9 +2958,9 @@ static const luaL_Reg kLogInfoMethods[] = {
 static const luaL_Reg kMixerMethods[] = {
     {"delete", mx_noop},
     {"getMasterVolume", mx_getMasterVolume},
-    {"setMasterVolume", mx_noop},
+    {"setMasterVolume", mx_setMasterVolume},
     {"getMasterMute", mx_getMasterMute},
-    {"setMasterMute", mx_noop},
+    {"setMasterMute", mx_setMasterMute},
     {nullptr, nullptr}};
 
 static const luaL_Reg kSpeedObjMethods[] = {
@@ -3627,6 +3680,36 @@ void LuaUI::setLastLogVoice(const std::string &voice)
 int LuaUI::logCount() const
 {
     return d_ ? (int)d_->logLines.size() : 0;
+}
+
+int LuaUI::soundVolume(const std::string &kind) const
+{
+    if (!d_ || !d_->L) return -1;
+    lua_State *L = d_->L;
+    int ret = -1;
+    lua_getglobal(L, "g_volume");
+    if (lua_istable(L, -1)) {
+        int n = (int)lua_rawlen(L, -1);
+        for (int i = 1; i <= n; ++i) {
+            lua_rawgeti(L, -1, i);
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "name");
+                const char *nm = lua_tostring(L, -1);
+                bool match = nm && kind == nm;
+                lua_pop(L, 1);
+                if (match) {
+                    lua_getfield(L, -1, "vol");
+                    if (lua_isnumber(L, -1)) ret = (int)std::lround(lua_tonumber(L, -1));
+                    lua_pop(L, 1);
+                    lua_pop(L, 1);
+                    break;
+                }
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    return ret;
 }
 
 std::string LuaUI::logVoiceAt(int idx) const

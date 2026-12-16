@@ -29,6 +29,11 @@ public:
                            const std::string &file, int volume, bool loop)>
             onSoundPlay;
         std::function<void(const std::string &kind, const std::string &slot)> onSoundStop;
+        // Master volume / mute changed by the script's Config -> Sound page
+        // (cclass.lua_Mixer setMasterVolume / setMasterMute).
+        std::function<void(int volume, bool mute)> onMasterVolume;
+        // A per-channel volume changed (RequestVolumeUpdate(kind)).
+        std::function<void(const std::string &kind)> onVolumeUpdate;
         std::function<std::string(int)> onSelectText;
         std::function<void(const std::string &)> onOpenUrl;
         // Shared game variables / flags (VM bridge)
@@ -86,6 +91,9 @@ public:
     // Voice file recorded for backlog line idx ("" when the line has no voice).
     std::string logVoiceAt(int idx) const;
     int logCount() const;
+    // Current volume (0..1000) of a g_volume entry ("bgm", "se", "char", ...),
+    // or -1 when not found.  Reflects the Lua Config -> Sound sliders.
+    int soundVolume(const std::string &kind) const;
 
     const std::string &lastError() const;
     bool ok() const;

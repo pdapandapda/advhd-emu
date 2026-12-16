@@ -238,6 +238,9 @@ private:
     UserConfig cfg_;
     std::string dataDir_;
     std::string cfgPath_;
+    // master volume / mute set by the script's Config -> Sound page
+    int masterVolume_ = 100;
+    bool masterMute_ = false;
 
     // save/load screen
     int slotPage_ = 0;
@@ -342,6 +345,9 @@ private:
     void audioPlaySe(const std::string &slot, const std::string &file, const std::string &archive = std::string());
     void audioStopChannel(const std::string &slot, float fade);
     void applyConfig(bool applyFullscreen);
+    int effectiveVolume(int base) const { return masterMute_ ? 0 : base * masterVolume_ / 100; }
+    void applyAudioVolumes();
+    void syncLuaVolume(const std::string &kind);
     void toggleFullscreen();
     void computePresentRect(int ow, int oh, SDL_Rect &dst) const;
     void presentFrame();
@@ -802,6 +808,17 @@ bool Host::init()
             if (kind == "bgm") audioStopBgm(0.f, slot, 2);
             else audioStopChannel(slot, 0.f);
         };
+        cb.onMasterVolume = [this](int volume, bool mute) {
+            masterVolume_ = std::max(0, std::min(100, volume));
+            masterMute_ = mute;
+            if (opts_.verbose) logf("audio", "master volume=%d mute=%d", masterVolume_, (int)masterMute_);
+            applyAudioVolumes();
+        };
+        cb.onVolumeUpdate = [this](const std::string &kind) {
+            syncLuaVolume(kind);
+            applyAudioVolumes();
+            if (!cfgPath_.empty()) cfg_.save(cfgPath_);
+        };
         cb.onSelectText = [this](int n) -> std::string {
             switch (n) {
             case 1: return "存档"; case 2: return "读档"; case 3: return "快进";
@@ -846,6 +863,12 @@ bool Host::init()
             bool c = luaUi_.callVoid("changeLanguage");
             logf("lua", "init sequence: initLegacyGame=%d initSystemScreen=%d changeLanguage=%d", (int)a, (int)b, (int)c);
             if (!luaUi_.lastError().empty()) logf("lua", "last error: %s", luaUi_.lastError().c_str());
+            masterVolume_ = std::max(0, std::min(100, luaUi_.getRegistryDword("MasterVolume", 100)));
+            masterMute_ = luaUi_.getRegistryDword("MasterMute", 0) != 0;
+            syncLuaVolume("bgm");
+            syncLuaVolume("se");
+            syncLuaVolume("char");
+            applyAudioVolumes();
         } else {
             logf("lua", "LuaUI init failed: %s", luaUi_.lastError().c_str());
         }
@@ -1039,6 +1062,26 @@ void Host::loadDialogFrame()
          best->x, best->y, best->w, best->h, best->png.size(), dialogW_, dialogH_, dialogTex_ ? "ok" : IMG_GetError());
 }
 
+void Host::applyAudioVolumes()
+{
+    if (!audioOk_) return;
+    Mix_VolumeMusic(effectiveVolume(cfg_.bgmVolume) * MIX_MAX_VOLUME / 100);
+    Mix_Volume(0, effectiveVolume(cfg_.voiceVolume) * MIX_MAX_VOLUME / 100);
+    for (auto &kv : seSlots_) {
+        if (kv.second.channel >= 0) Mix_Volume(kv.second.channel, effectiveVolume(cfg_.seVolume) * MIX_MAX_VOLUME / 100);
+    }
+}
+
+void Host::syncLuaVolume(const std::string &kind)
+{
+    int v = luaUi_.soundVolume(kind);
+    if (v < 0) return;
+    v = std::max(0, std::min(100, v / 10));
+    if (kind == "bgm") cfg_.bgmVolume = v;
+    else if (kind == "se") cfg_.seVolume = v;
+    else if (kind == "char") cfg_.voiceVolume = v;
+}
+
 void Host::loadTitle()
 {
     if (titleLoaded_ || titleLoadTried_) return;
@@ -1107,7 +1150,7 @@ void Host::audioPlayBgm(const std::string &file, const std::string &archive,
         curBgmFromLua_ = false;
         return;
     }
-    Mix_VolumeMusic(cfg_.bgmVolume * MIX_MAX_VOLUME / 100);
+    Mix_VolumeMusic(effectiveVolume(cfg_.bgmVolume) * MIX_MAX_VOLUME / 100);
     if (Mix_PlayMusic(music_, -1) != 0) logf("audio", "Mix_PlayMusic failed: %s", Mix_GetError());
     logf("audio", "playing bgm %s", file.c_str());
     curBgm_ = file;
@@ -1158,7 +1201,7 @@ void Host::audioPlayVoice(const std::string &file)
         if (game_.logMissing) logf("audio", "voice decode failed: %s (%s)", file.c_str(), Mix_GetError());
         return;
     }
-    Mix_Volume(0, cfg_.voiceVolume * MIX_MAX_VOLUME / 100);
+    Mix_Volume(0, effectiveVolume(cfg_.voiceVolume) * MIX_MAX_VOLUME / 100);
     Mix_PlayChannel(0, voiceChunk_, 0);
 }
 
@@ -1184,7 +1227,7 @@ void Host::audioPlaySe(const std::string &slot, const std::string &file, const s
         return;
     }
     int ch = Mix_PlayChannel(-1, chunk, 0);
-    if (ch >= 0) Mix_Volume(ch, cfg_.seVolume * MIX_MAX_VOLUME / 100);
+    if (ch >= 0) Mix_Volume(ch, effectiveVolume(cfg_.seVolume) * MIX_MAX_VOLUME / 100);
     SeSlot s;
     s.channel = ch;
     s.chunk = chunk;
@@ -1310,12 +1353,7 @@ void Host::applyWindowSize(int w, int h)
 void Host::applyConfig(bool applyFullscreen)
 {
     game_.autoplayMsgDelay = cfg_.autoDelayCs / 100.0;
-    if (audioOk_) {
-        Mix_VolumeMusic(cfg_.bgmVolume * MIX_MAX_VOLUME / 100);
-        Mix_Volume(0, cfg_.voiceVolume * MIX_MAX_VOLUME / 100);
-        for (auto &kv : seSlots_)
-            if (kv.second.channel >= 0) Mix_Volume(kv.second.channel, cfg_.seVolume * MIX_MAX_VOLUME / 100);
-    }
+    if (audioOk_) applyAudioVolumes();
     if (applyFullscreen && win_) {
         SDL_SetWindowFullscreen(win_, cfg_.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     }
