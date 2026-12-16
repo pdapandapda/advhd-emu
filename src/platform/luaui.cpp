@@ -799,16 +799,22 @@ static int ll_initSubLayer(lua_State *L)
     SubLayer *sub = G->findSub(l, subId);
     if (sub) {
         bool keepVis = sub->visible;
+        ColorF keepCol = sub->color;
         bool vis = true;
         bool hasFlag = !lua_isnoneornil(L, 5);
         if (hasFlag) vis = optBool(L, 5, true);
         G->resetSub(*sub, vis);
-        // Scripts use initSubLayer(sub, 0) to reset parameters of a group of
-        // sublayers without changing visibility (e.g. the ConfigBase logo loop
-        // resets 19..26 with 0 after showing the shield 26 with 1).  Only an
-        // explicit flag=1 makes a sublayer visible; flag=0 keeps its current
-        // visibility so pre-shown sublayers are not hidden.
-        if (hasFlag && !vis) sub->visible = keepVis;
+        // Scripts use initSubLayer(sub, 0) to reset geometry of a sublayer
+        // without changing visibility or colour (e.g. the ConfigBase logo loop
+        // resets 19..26 with 0 after showing the shield 26 with 1; movable
+        // sliders reset their hit-mask sublayer with 0 after bt_init set its
+        // colour to alpha 0, so its solid hit-mask image must stay invisible).
+        // Only an explicit flag=1 makes a sublayer visible; flag=0 keeps its
+        // current visibility / colour.
+        if (hasFlag && !vis) {
+            sub->visible = keepVis;
+            sub->color = keepCol;
+        }
     }
     lua_pushboolean(L, sub != nullptr);
     return 1;

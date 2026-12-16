@@ -42,6 +42,7 @@ struct Options {
     std::string clicks;
     std::string rclicks;
     std::string moves;
+    std::string drags;
     std::string movieTest;
     std::string renderer; // auto|opengl|opengles2|software (empty: env/config)
     double overlayDelay = 0.6;
@@ -286,11 +287,20 @@ private:
         bool done = false;
         int button = SDL_BUTTON_LEFT;
     };
+    struct ScriptedDrag {
+        double t = 0;
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        int stage = 0;
+        double nextT = 0;
+        bool done = false;
+    };
     std::vector<ScriptedClick> clicks_;
     std::vector<ScriptedClick> rclicks_;
     std::vector<ScriptedClick> moves_;
+    std::vector<ScriptedDrag> drags_;
     void parseClicks(const std::string &spec, std::vector<ScriptedClick> &out, int button = SDL_BUTTON_LEFT);
     void parseMoves(const std::string &spec);
+    void parseDrags(const std::string &spec, std::vector<ScriptedDrag> &out);
 
     // movie playback (PlayMovie / ED.dat)
     MoviePlayer movie_;
@@ -559,6 +569,7 @@ bool Host::init()
     parseClicks(opts_.clicks, clicks_);
     parseClicks(opts_.rclicks, rclicks_, SDL_BUTTON_RIGHT);
     parseMoves(opts_.moves);
+    parseDrags(opts_.drags, drags_);
 
     if (!opts_.noAudio) {
         if (Mix_Init(MIX_INIT_OGG) & MIX_INIT_OGG) {
@@ -2011,6 +2022,20 @@ void Host::parseMoves(const std::string &spec)
         sc.x = atoi(item.substr(c1 + 1, c2 - c1 - 1).c_str());
         sc.y = atoi(item.substr(c2 + 1).c_str());
         moves_.push_back(sc);
+    }
+}
+
+void Host::parseDrags(const std::string &spec, std::vector<ScriptedDrag> &out)
+{
+    out.clear();
+    size_t p = 0;
+    while (p < spec.size()) {
+        size_t semi = spec.find(';', p);
+        std::string item = spec.substr(p, semi == std::string::npos ? std::string::npos : semi - p);
+        p = semi == std::string::npos ? spec.size() : semi + 1;
+        if (item.empty()) continue;
+        ScriptedDrag d;
+        if (sscanf(item.c_str(), "%lf:%d,%d>%d,%d", &d.t, &d.x1, &d.y1, &d.x2, &d.y2) == 5) out.push_back(d);
     }
 }
 
@@ -3485,6 +3510,62 @@ int Host::run()
             if (c.done || now - startTime_ < c.t) continue;
             injectClick(c);
         }
+        // scripted drags (slider / drag tests): "t:x1,y1>x2,y2;..."
+        for (auto &d : drags_) {
+            if (d.done) continue;
+            double el = now - startTime_;
+            if (el < d.t) continue;
+            auto pushMotion = [&](int x, int y, Uint32 state) {
+                SDL_Event me;
+                SDL_zero(me);
+                me.type = SDL_MOUSEMOTION;
+                me.motion.x = (Sint32)x;
+                me.motion.y = (Sint32)y;
+                me.motion.state = state;
+                ++scriptedEvents_;
+                SDL_PushEvent(&me);
+            };
+            if (d.stage == 0) {
+                pushMotion(d.x1, d.y1, 0);
+                SDL_Event me;
+                SDL_zero(me);
+                me.type = SDL_MOUSEBUTTONDOWN;
+                me.button.button = SDL_BUTTON_LEFT;
+                me.button.state = SDL_PRESSED;
+                me.button.clicks = 1;
+                me.button.x = (Sint32)d.x1;
+                me.button.y = (Sint32)d.y1;
+                ++scriptedEvents_;
+                SDL_PushEvent(&me);
+                d.stage = 1;
+                d.nextT = el + 0.06;
+                logf("ui", "scripted drag start at %.2fs (%d,%d)->(%d,%d)", d.t, d.x1, d.y1, d.x2, d.y2);
+            } else if (d.stage == 1) {
+                if (el < d.nextT) continue;
+                double total = 0.25;
+                double frac = (el - d.t - 0.06) / total;
+                if (frac >= 1.0) {
+                    pushMotion(d.x2, d.y2, SDL_BUTTON_LMASK);
+                    SDL_Event me;
+                    SDL_zero(me);
+                    me.type = SDL_MOUSEBUTTONUP;
+                    me.button.button = SDL_BUTTON_LEFT;
+                    me.button.state = SDL_RELEASED;
+                    me.button.clicks = 1;
+                    me.button.x = (Sint32)d.x2;
+                    me.button.y = (Sint32)d.y2;
+                    ++scriptedEvents_;
+                    SDL_PushEvent(&me);
+                    d.done = true;
+                    logf("ui", "scripted drag end at %.2fs (%d,%d)", el, d.x2, d.y2);
+                } else {
+                    int x = d.x1 + (int)std::lround((d.x2 - d.x1) * frac);
+                    int y = d.y1 + (int)std::lround((d.y2 - d.y1) * frac);
+                    pushMotion(x, y, SDL_BUTTON_LMASK);
+                    d.nextT = el + 0.016;
+                }
+            }
+        }
 
         // resume VM after a Lua UI menu closed
         if (!luaPaused_ && !luaModalWait_ && game_.state() == RunState::WaitingLua) game_.resumeFromLua();
@@ -3800,6 +3881,7 @@ void printUsage(const char *argv0)
            "  --move <t>:<x>,<y>     synthetic mouse move (hover) at time t\n"
            "  --click <spec>         inject left clicks (headless UI test), e.g. \"1.5:607,956;2.1:440,270\"\n"
            "  --rclick <spec>        inject right clicks (same spec format as --click)\n"
+           "  --drag <spec>          inject left-button drags: \"t:x1,y1>x2,y2;...\"\n"
            "  --movie-test <file>    play a movie file directly at startup (e.g. ED.DAT) and exit when done\n"
            "  --duration <sec>       quit after N seconds\n"
            "  --shots <dir>          save periodic PNG screenshots to dir\n"
@@ -3834,6 +3916,7 @@ int main(int argc, char **argv)
         else if (a == "--click") o.clicks = next();
         else if (a == "--rclick") o.rclicks = next();
         else if (a == "--move") { if (i + 1 < argc) o.moves = argv[++i]; }
+        else if (a == "--drag") { if (i + 1 < argc) o.drags = argv[++i]; }
         else if (a == "--movie-test") o.movieTest = next();
         else if (a == "--continue") o.continueAtStart = true;
         else if (a == "--autosave-at") o.autosaveAt = atof(next().c_str());
