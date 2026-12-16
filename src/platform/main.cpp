@@ -138,6 +138,7 @@ private:
     std::string curMsgKey_;
     bool curMsgWasRead_ = true;
     bool pendingLogVoice_ = false;
+    std::string lastVoiceFile_;
     void loadReadState();
     void saveReadState();
     std::string readStatePath() const { return pathJoin(dataDir_, "readstate.txt"); }
@@ -681,6 +682,18 @@ bool Host::init()
                 if (!v.empty()) audioPlayVoice(v);
                 break;
             }
+            case RQ_VOICEREPEAT: {
+                // message-window repeat button: replay the current message's
+                // voice (fall back to the last played voice when the current
+                // message has none)
+                std::string v;
+                int n = luaUi_.logCount();
+                if (n > 0) v = luaUi_.logVoiceAt(n - 1);
+                if (v.empty()) v = lastVoiceFile_;
+                if (opts_.verbose) logf("audio", "voice repeat: '%s'", v.c_str());
+                if (!v.empty()) audioPlayVoice(v);
+                break;
+            }
             case RQ_SELECTSAVEGAME: {
                 // script reports that a choice menu is being shown: keep a
                 // snapshot of the VM at that ShowChoice instruction.
@@ -1185,7 +1198,8 @@ void Host::audioStopBgm(float fade, const std::string &slot, int source)
 
 void Host::audioPlayVoice(const std::string &file)
 {
-    if (!audioOk_ || file.empty()) return;
+    if (!audioOk_ || file.empty() || file == "-1") return;
+    lastVoiceFile_ = file;
     if (voiceChunk_) {
         Mix_HaltChannel(0);
         Mix_FreeChunk(voiceChunk_);
