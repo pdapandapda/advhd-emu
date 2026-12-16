@@ -149,6 +149,9 @@ bool UserConfig::load(const std::string &path)
         else if (k == "autoDelayCs") autoDelayCs = atoi(v.c_str());
         else if (k == "fullscreen") fullscreen = atoi(v.c_str()) != 0;
         else if (k == "skipUnread") skipUnread = atoi(v.c_str()) != 0;
+        else if (k == "renderer") {
+            if (v == "auto" || v == "opengl" || v == "opengles2" || v == "software") renderer = v;
+        }
     }
     if (textSpeed < 10) textSpeed = 10;
     if (textSpeed > 240) textSpeed = 240;
@@ -174,6 +177,7 @@ bool UserConfig::save(const std::string &path) const
     text += "autoDelayCs=" + std::to_string(autoDelayCs) + "\n";
     text += "fullscreen=" + std::to_string(fullscreen ? 1 : 0) + "\n";
     text += "skipUnread=" + std::to_string(skipUnread ? 1 : 0) + "\n";
+    text += "renderer=" + (renderer.empty() ? std::string("auto") : renderer) + "\n";
     (void)buf;
     return writeWholeFile(path, text);
 }

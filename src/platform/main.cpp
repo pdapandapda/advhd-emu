@@ -43,6 +43,7 @@ struct Options {
     std::string rclicks;
     std::string moves;
     std::string movieTest;
+    std::string renderer; // auto|opengl|opengles2|software (empty: env/config)
     double overlayDelay = 0.6;
     bool continueAtStart = false;
     double autosaveAt = -1.0;
@@ -433,12 +434,57 @@ bool Host::init()
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return false;
     }
-    ren_ = SDL_CreateRenderer(win_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!ren_) ren_ = SDL_CreateRenderer(win_, -1, SDL_RENDERER_SOFTWARE);
-    if (!ren_) ren_ = SDL_CreateRenderer(win_, -1, 0);
-    if (!ren_) {
-        fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
-        return false;
+    // Renderer backend selection: CLI --renderer > env ADVHD_RENDERER >
+    // config.txt renderer= > auto.  SDL2 on Linux ships OpenGL, OpenGL ES 2
+    // and software renderers; the OpenGL/GLES ones are GPU accelerated.
+    {
+        std::string req = opts_.renderer;
+        if (req.empty()) {
+            const char *env = getenv("ADVHD_RENDERER");
+            if (env && *env) req = env;
+        }
+        if (req.empty()) {
+            std::string dd = resolveDataDir(game_.resources().gameDir(), opts_.dataDir);
+            UserConfig tmp;
+            if (tmp.load(pathJoin(dd, "config.txt"))) req = tmp.renderer;
+        }
+        for (auto &c : req) c = (char)tolower((unsigned char)c);
+        if (req == "gl") req = "opengl";
+        else if (req == "gles" || req == "gles2" || req == "opengles") req = "opengles2";
+        else if (req == "sw" || req == "cpu") req = "software";
+        if (req != "opengl" && req != "opengles2" && req != "software") req = "auto";
+
+        // SDL2 selects a backend by name through SDL_HINT_RENDER_DRIVER.
+        auto tryRenderer = [&](const char *drv, Uint32 flags) -> SDL_Renderer * {
+            if (drv) SDL_SetHint(SDL_HINT_RENDER_DRIVER, drv);
+            else SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
+            SDL_Renderer *r = SDL_CreateRenderer(win_, -1, flags);
+            if (!r) {
+                logf("ui", "renderer '%s' flags=0x%x unavailable: %s", drv ? drv : "auto", (unsigned)flags, SDL_GetError());
+            }
+            return r;
+        };
+        if (req == "opengl" || req == "opengles2") {
+            const char *drv = req == "opengl" ? "opengl" : "opengles2";
+            ren_ = tryRenderer(drv, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+            if (!ren_) ren_ = tryRenderer(drv, SDL_RENDERER_ACCELERATED);
+            if (!ren_) {
+                logf("ui", "requested renderer '%s' failed, falling back to auto", drv);
+            }
+        } else if (req == "software") {
+            ren_ = tryRenderer("software", 0);
+        }
+        if (!ren_) {
+            ren_ = tryRenderer(nullptr, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+            if (!ren_) ren_ = tryRenderer(nullptr, SDL_RENDERER_ACCELERATED);
+            if (!ren_) ren_ = tryRenderer("software", 0);
+            if (!ren_) ren_ = tryRenderer(nullptr, 0);
+        }
+        if (!ren_) {
+            fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+            return false;
+        }
+        logf("ui", "renderer requested=%s", req.c_str());
     }
     SDL_SetRenderDrawBlendMode(ren_, SDL_BLENDMODE_BLEND);
     // Render the 1920x1080 logical frame into an offscreen target so the
@@ -3328,9 +3374,40 @@ void Host::render()
 
 void Host::saveScreenshot(const std::string &path)
 {
+    SDL_SetRenderTarget(ren_, nullptr);
     int ow = 0, oh = 0;
     SDL_GetRendererOutputSize(ren_, &ow, &oh);
     if (ow <= 0 || oh <= 0) return;
+    if (useFrameTarget_ && frameTex_) {
+        // Read back the 1920x1080 offscreen frame instead of the window
+        // back buffer: after SDL_RenderPresent the back buffer content is
+        // undefined (on GLES/EGL it is commonly cleared to black).  Scale the
+        // grabbed frame to the window output size, matching earlier output.
+        if (SDL_SetRenderTarget(ren_, frameTex_) != 0) {
+            logf("shot", "SetRenderTarget failed: %s", SDL_GetError());
+            return;
+        }
+        std::vector<uint8_t> fpix((size_t)SCREEN_W * SCREEN_H * 4);
+        int rc = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), SCREEN_W * 4);
+        SDL_SetRenderTarget(ren_, nullptr);
+        if (rc != 0) {
+            logf("shot", "RenderReadPixels(frame) failed: %s", SDL_GetError());
+            return;
+        }
+        SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(fpix.data(), SCREEN_W, SCREEN_H, 32, SCREEN_W * 4,
+                                                               SDL_PIXELFORMAT_ABGR8888);
+        if (!full) return;
+        SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ABGR8888);
+        if (!surf) {
+            SDL_FreeSurface(full);
+            return;
+        }
+        SDL_BlitScaled(full, nullptr, surf, nullptr);
+        SDL_FreeSurface(full);
+        if (IMG_SavePNG(surf, path.c_str()) != 0) logf("shot", "IMG_SavePNG failed: %s", IMG_GetError());
+        SDL_FreeSurface(surf);
+        return;
+    }
     std::vector<uint8_t> pixels((size_t)ow * oh * 4);
     if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pixels.data(), ow * 4) != 0) {
         logf("shot", "RenderReadPixels failed: %s", SDL_GetError());
@@ -3729,6 +3806,8 @@ void printUsage(const char *argv0)
            "  --shot-interval <sec>  screenshot interval (default 1.0)\n"
            "  --width <w> --height <h>  window size (default 1280x720)\n"
            "  --fullscreen          start in fullscreen (also toggled with F11 / Alt+Enter)\n"
+           "  --renderer <name>     rendering backend: auto | opengl | opengles2 | software\n"
+           "                         (also ADVHD_RENDERER env or config.txt renderer=)\n"
            "  --no-audio --no-typewriter --log --verbose\n"
            "  --dump-script <name>   disassemble a ws2 script and exit\n",
            argv0);
@@ -3773,6 +3852,7 @@ int main(int argc, char **argv)
         else if (a == "--no-audio") o.noAudio = true;
         else if (a == "--legacy-ui") o.legacyUi = true;
         else if (a == "--fullscreen") o.fullscreen = true;
+        else if (a == "--renderer") o.renderer = next();
         else if (a == "--no-typewriter") o.noTypewriter = true;
         else if (a == "--log") o.logMessages = true;
         else if (a == "--verbose") o.verbose = true;
