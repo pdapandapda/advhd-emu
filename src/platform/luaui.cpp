@@ -118,8 +118,13 @@ struct Layer {
     uint32_t textARGB = 0xFFFFFFFF, edgeARGB = 0xFF000000;
     bool textHasColor = false;
     std::vector<Effect> effects;
+    // LAYER PARAM_RECT: visible sub-rect (local coords) used as a viewport
+    // (config preview crop / zoom)
+    bool hasRect = false;
+    float rect[4] = {0, 0, 0, 0};
     // log text layer state
     int logStart = 0;
+    bool logInited = false;
     bool isLog = false;
     bool isThumbnail = false;
     // movie placeholder
@@ -196,6 +201,8 @@ struct LuaUIImpl {
     std::unordered_map<std::string, int> registry;
     bool registryDirty = false;
     std::vector<std::string> logLines;
+    std::vector<std::string> logVoices; // parallel to logLines: voice file for backlog replay
+    std::unordered_map<std::string, int> logHeightCache;
     int logPageLines = 4;
     std::unordered_map<int, bool> flags;
     std::unordered_map<int, double> vars;
@@ -530,6 +537,11 @@ struct LuaUIImpl {
     void drawText(Layer *l, float ox, float oy, float alpha, float scx, float scy);
     TTF_Font *getFont(int px);
     SDL_Texture *renderTextTexture(const std::string &text, int px, uint32_t argb, int wrapW = 1800);
+    struct LogRow { int index; float x, y, w, h; };
+    int logLineHeight(const std::string &text, int px, int wrapW);
+    std::vector<LogRow> logRows(Layer *l);
+    int logContentHeight(Layer *l);
+    void drawLog(Layer *l, float ox, float oy, float alpha, float scx, float scy);
     void parseFontSetText(const std::vector<std::string> &args);
     void tickEffects(double dt);
     void tickTransitions(double dt);
@@ -753,16 +765,30 @@ static int ll_insertMovieLayer(lua_State *L)
 static int ll_logIndexByIdx(lua_State *L)
 {
     // getIndexLogLayerText(setName, key, line) -> log line index
-    lua_pushinteger(L, optInt(L, 4, -1));
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int line = optInt(L, 4, -1);
+    if (l && l->isLog && line >= 0 && line < (int)G->logLines.size()) lua_pushinteger(L, line);
+    else lua_pushinteger(L, -1);
     return 1;
 }
 static int ll_logRectByIdx(lua_State *L)
 {
-    // getLogTextRectIndex(setName, key, line, ?) -> x, y, w, h
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
+    // getLogTextRectIndex(setName, key, line, ...) -> x, y, w, h (logical screen space)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int line = optInt(L, 4, -1);
+    float rx = 0, ry = 0, rw = 0, rh = 0;
+    if (l && l->isLog) {
+        auto rows = G->logRows(l);
+        for (auto &r : rows) {
+            if (r.index == line) { rx = r.x; ry = r.y; rw = r.w; rh = r.h; break; }
+        }
+    }
+    lua_pushnumber(L, rx);
+    lua_pushnumber(L, ry);
+    lua_pushnumber(L, rw);
+    lua_pushnumber(L, rh);
     return 4;
 }
 static int ll_initSubLayer(lua_State *L)
@@ -876,7 +902,9 @@ static int ll_insertLogLayer(lua_State *L)
     l->textHasColor = true;
     l->textColor[0] = l->textColor[1] = l->textColor[2] = l->textColor[3] = 1.f;
     l->textScale = 1.f;
+    l->textMargin = (float)optNum(L, 10, 0.f); // fLineMargin
     l->logStart = 0;
+    l->logInited = false;
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -889,27 +917,61 @@ static Layer *findLogLayer(lua_State *L)
 }
 static int ll_getLogTextInfo(lua_State *L)
 {
+    // returns (totalContentHeight, currentScrollOffset, pageHeight, maxScrollOffset)
+    // currentScrollOffset is <= 0 (0 = top), maxScrollOffset is negative.
     Layer *l = findLogLayer(L);
-    int total = (int)G->logLines.size();
-    int page = G->logPageLines;
-    int start = l ? l->logStart : 0;
-    (void)start;
+    if (!l) {
+        lua_pushinteger(L, 0); lua_pushinteger(L, 0); lua_pushinteger(L, 0); lua_pushinteger(L, 0);
+        return 4;
+    }
+    int total = G->logContentHeight(l);
+    int page = (int)l->h;
+    if (page < 1) page = 1;
+    int maxScroll = total > page ? page - total : 0;
+    if (!l->logInited) {
+        // open the backlog at the newest line (bottom), like the original engine
+        l->logInited = true;
+        l->logStart = maxScroll;
+    }
+    int cur = l->logStart;
+    if (cur > 0) cur = 0;
+    if (cur < maxScroll) cur = maxScroll;
+    l->logStart = cur;
     lua_pushinteger(L, total);
-    lua_pushinteger(L, 0);
+    lua_pushinteger(L, cur);
     lua_pushinteger(L, page);
-    lua_pushinteger(L, 0);
+    lua_pushinteger(L, maxScroll);
     return 4;
 }
 static int ll_setLogTextStart(lua_State *L)
 {
     Layer *l = findLogLayer(L);
     int start = optInt(L, 4, 0);
-    if (l) l->logStart = start;
+    if (l) {
+        int total = G->logContentHeight(l);
+        int page = (int)l->h;
+        if (page < 1) page = 1;
+        int maxScroll = total > page ? page - total : 0;
+        if (start > 0) start = 0;
+        if (start < maxScroll) start = maxScroll;
+        l->logStart = start;
+    }
     return 0;
 }
 static int ll_logHitText(lua_State *L)
 {
-    lua_pushinteger(L, -1);
+    // hitTestLogLayerText(setName, key, x, y) -> log line index or -1
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    float x = (float)optNum(L, 4, 0), y = (float)optNum(L, 5, 0);
+    int hit = -1;
+    if (l && l->isLog && x >= l->x && x < l->x + l->w && y >= l->y && y < l->y + l->h) {
+        auto rows = G->logRows(l);
+        for (auto &r : rows) {
+            if (y >= r.y && y < r.y + r.h) { hit = r.index; break; }
+        }
+    }
+    lua_pushinteger(L, hit);
     return 1;
 }
 static int ll_pageUpLogText(lua_State *L)
@@ -921,13 +983,22 @@ static int ll_onWheelMouseLogLayer(lua_State *L)
 {
     Layer *l = findLogLayer(L);
     int delta = optInt(L, 4, 0);
+    bool atEnd = false;
     if (l) {
-        l->logStart -= delta;
-        int total = (int)G->logLines.size();
-        if (l->logStart < 0) l->logStart = 0;
-        if (l->logStart > total) l->logStart = total;
+        int total = G->logContentHeight(l);
+        int page = (int)l->h;
+        if (page < 1) page = 1;
+        int maxScroll = total > page ? page - total : 0;
+        int step = page / 3;
+        if (step < 40) step = 40;
+        int ns = l->logStart + delta * step;
+        if (ns > 0) ns = 0;
+        if (ns < maxScroll) ns = maxScroll;
+        if (ns == l->logStart) atEnd = true;
+        l->logStart = ns;
+        if (maxScroll == 0) atEnd = true;
     }
-    lua_pushboolean(L, 0);
+    lua_pushboolean(L, atEnd);
     return 1;
 }
 static int ll_insertThumbnailLayer(lua_State *L)
@@ -1020,6 +1091,7 @@ static int ll_setParam(lua_State *L)
     case PARAM_SIZE: l->w = a; l->h = b; break;
     case PARAM_COLOR: l->color.r = a; l->color.g = b; l->color.b = c; l->color.a = d; break;
     case PARAM_SCALE: l->sx = a; l->sy = b; break;
+    case PARAM_RECT: l->hasRect = (c > 0.5f && d > 0.5f); l->rect[0] = a; l->rect[1] = b; l->rect[2] = c; l->rect[3] = d; break;
     case PARAM_ROTATE: l->rot = a; break;
     default: break;
     }
@@ -1038,6 +1110,7 @@ static int ll_getParam(lua_State *L)
         case PARAM_SIZE: a = l->w; b = l->h; c = 0; d = 0; break;
         case PARAM_COLOR: a = l->color.r; b = l->color.g; c = l->color.b; d = l->color.a; break;
         case PARAM_SCALE: a = l->sx; b = l->sy; c = 1; d = 0; break;
+        case PARAM_RECT: if (l->hasRect) { a = l->rect[0]; b = l->rect[1]; c = l->rect[2]; d = l->rect[3]; } else { a = b = c = d = 0; } break;
         case PARAM_ROTATE: a = l->rot; break;
         default: break;
         }
@@ -1399,10 +1472,31 @@ static int ll_noop(lua_State *L)
 }
 static int ll_getScreenAspect(lua_State *L)
 {
-    lua_pushnumber(L, 16);
-    lua_pushnumber(L, 9);
-    lua_pushnumber(L, 0);
-    lua_pushnumber(L, 0);
+    // returns (aspectW, aspectH, screenW, screenH) for the current window
+    // (borderless fullscreen: desktop resolution).  The config System page
+    // uses this to draw the wide-screen preview for each zoom mode.
+    int w = 1920, h = 1080;
+    if (G && G->ren) {
+        bool got = false;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        if (SDL_Window *win = SDL_RenderGetWindow(G->ren)) {
+            SDL_GetWindowSize(win, &w, &h);
+            got = (w > 0 && h > 0);
+        }
+#endif
+        if (!got) SDL_GetRendererOutputSize(G->ren, &w, &h);
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    int aw = w, ah = h;
+    int a = w, b = h;
+    while (b) { int t = a % b; a = b; b = t; }
+    if (a > 0) { aw = w / a; ah = h / a; }
+    if (std::fabs((double)w / (double)h - 16.0 / 9.0) < 0.012) { aw = 16; ah = 9; }
+    lua_pushnumber(L, aw);
+    lua_pushnumber(L, ah);
+    lua_pushnumber(L, w);
+    lua_pushnumber(L, h);
     return 4;
 }
 static int ll_noopTrue(lua_State *L)
@@ -1489,16 +1583,104 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
     return t;
 }
 
+int LuaUIImpl::logLineHeight(const std::string &text, int px, int wrapW)
+{
+    std::string key = std::to_string(px) + "|" + std::to_string(wrapW) + "|" + text;
+    auto it = logHeightCache.find(key);
+    if (it != logHeightCache.end()) return it->second;
+    int h = px + 8;
+    SDL_Texture *t = renderTextTexture(text, px, 0xFFFFFFFF, wrapW);
+    if (t) {
+        int tw = 0, th = 0;
+        SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
+        if (th > 0) h = th;
+        SDL_DestroyTexture(t);
+    }
+    logHeightCache[key] = h;
+    return h;
+}
+
+std::vector<LuaUIImpl::LogRow> LuaUIImpl::logRows(Layer *l)
+{
+    std::vector<LogRow> rows;
+    if (!l) return rows;
+    int px = l->fontSize > 0 ? l->fontSize : 32;
+    int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+    int gap = (int)(l->textMargin * px);
+    float y = l->y + (float)l->logStart;
+    for (size_t i = 0; i < logLines.size(); ++i) {
+        if (logLines[i].empty()) continue;
+        int h = logLineHeight(logLines[i], px, wrapW);
+        rows.push_back(LogRow{(int)i, l->x, y, l->w, (float)h});
+        y += (float)h + (float)gap;
+    }
+    return rows;
+}
+
+int LuaUIImpl::logContentHeight(Layer *l)
+{
+    if (!l) return 0;
+    auto rows = logRows(l);
+    if (rows.empty()) return 0;
+    float top = l->y + (float)l->logStart;
+    return (int)(rows.back().y + rows.back().h - top);
+}
+
+void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, float scy)
+{
+    if (!l || logLines.empty()) return;
+    int px = l->fontSize > 0 ? l->fontSize : 32;
+    int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+    int gap = (int)(l->textMargin * px);
+    uint32_t argb = l->textARGB;
+    SDL_Rect oldClip;
+    SDL_bool hadClip = SDL_RenderIsClipEnabled(ren);
+    SDL_RenderGetClipRect(ren, &oldClip);
+    SDL_Rect clip{(int)ox, (int)oy, (int)(l->w * scx), (int)(l->h * scy)};
+    SDL_RenderSetClipRect(ren, &clip);
+    float y = oy + (float)l->logStart;
+    Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
+    float bottom = oy + l->h;
+    for (size_t i = 0; i < logLines.size(); ++i) {
+        int h = logLineHeight(logLines[i], px, wrapW);
+        if (y + h > oy && y < bottom) {
+            std::string key = "log|" + std::to_string(px) + "|" + std::to_string(wrapW) + "|" + logLines[i];
+            SDL_Texture *t = nullptr;
+            auto it = textTex.find(key);
+            if (it != textTex.end()) t = it->second;
+            else {
+                t = renderTextTexture(logLines[i], px, argb, wrapW);
+                if (t) textTex[key] = t;
+            }
+            if (t) {
+                int tw = 0, th = 0;
+                SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
+                SDL_Rect dst;
+                dst.x = (int)ox;
+                dst.y = (int)y;
+                dst.w = (int)(tw * l->textScale * scx);
+                dst.h = (int)(th * l->textScale * scy);
+                SDL_Rect sh{dst.x + 2, dst.y + 2, dst.w, dst.h};
+                SDL_SetTextureColorMod(t, 0, 0, 0);
+                SDL_SetTextureAlphaMod(t, (Uint8)(a * 0.75f));
+                SDL_RenderCopy(ren, t, nullptr, &sh);
+                SDL_SetTextureColorMod(t, 255, 255, 255);
+                SDL_SetTextureAlphaMod(t, a);
+                SDL_RenderCopy(ren, t, nullptr, &dst);
+            }
+        }
+        y += (float)h + (float)gap;
+        if (y > bottom) break;
+    }
+    if (hadClip) SDL_RenderSetClipRect(ren, &oldClip);
+    else SDL_RenderSetClipRect(ren, nullptr);
+}
+
 void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, float scy)
 {
     if (l->isLog) {
-        // join engine backlog lines (skipping leading blank line)
-        std::string all;
-        for (size_t i = 0; i < logLines.size(); ++i) {
-            if (i) all += "\n\n";
-            all += logLines[i];
-        }
-        l->text = all;
+        drawLog(l, ox, oy, alpha, scx, scy);
+        return;
     }
     if (l->text.empty()) return;
     uint32_t argb = l->textARGB;
@@ -1600,12 +1782,44 @@ void LuaUIImpl::renderLayer(LayerSet *s, Layer *l)
     bool vis;
     worldOrigin(s, l, ox, oy, vis, alpha, scx, scy);
     if (!vis || alpha <= 0.003f) return;
+    SDL_bool hadClip = SDL_RenderIsClipEnabled(ren);
+    SDL_Rect oldClip{};
+    SDL_RenderGetClipRect(ren, &oldClip);
+    bool rectClip = false;
+    if (l->hasRect && l->rect[2] > 0.5f && l->rect[3] > 0.5f) {
+        // RECT is a viewport: the visible window sits at the layer origin and
+        // its size is rect.w x rect.h (scaled); the layer content is shifted so
+        // that local (rect.x, rect.y) maps to the viewport top-left.
+        SDL_Rect clip;
+        clip.x = (int)std::lround(ox);
+        clip.y = (int)std::lround(oy);
+        clip.w = (int)std::lround(l->rect[2] * scx);
+        clip.h = (int)std::lround(l->rect[3] * scy);
+        if (clip.w > 0 && clip.h > 0) {
+            if (hadClip) {
+                int x1 = std::max(clip.x, oldClip.x), y1 = std::max(clip.y, oldClip.y);
+                int x2 = std::min(clip.x + clip.w, oldClip.x + oldClip.w);
+                int y2 = std::min(clip.y + clip.h, oldClip.y + oldClip.h);
+                clip = SDL_Rect{x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
+            }
+            SDL_RenderSetClipRect(ren, &clip);
+            // RECT is a viewport onto the scaled layer: its top-left lands on
+            // the layer position and the rest of the content shifts out.
+            ox -= l->rect[0] * scx;
+            oy -= l->rect[1] * scy;
+            rectClip = true;
+        }
+    }
     if (l->isText) {
         drawText(l, ox, oy, alpha, scx, scy);
-        return;
+    } else {
+        // PNA record order is front-to-back: draw from the last record upwards
+        for (int i = (int)l->subs.size() - 1; i >= 0; --i) drawSub(s, l, l->subs[i], ox, oy, alpha, scx, scy);
     }
-    // PNA record order is front-to-back: draw from the last record upwards
-    for (int i = (int)l->subs.size() - 1; i >= 0; --i) drawSub(s, l, l->subs[i], ox, oy, alpha, scx, scy);
+    if (rectClip) {
+        if (hadClip) SDL_RenderSetClipRect(ren, &oldClip);
+        else SDL_RenderSetClipRect(ren, nullptr);
+    }
 }
 
 void LuaUIImpl::renderLayerSet(LayerSet *s)
@@ -1844,6 +2058,10 @@ static std::string soundBaseName(const std::string &file)
     if (slash != std::string::npos) s = s.substr(slash + 1);
     return s;
 }
+static bool validSoundName(const std::string &f)
+{
+    return !f.empty() && f != "-1";
+}
 static int snd_SndPlay(lua_State *L)
 {
     // SndPlay(slot, arcFileName, fileName, vol, mute)
@@ -1852,8 +2070,10 @@ static int snd_SndPlay(lua_State *L)
     const char *name = optStr(L, 4);
     int vol = optInt(L, 5, 80);
     bool mute = optBool(L, 6, false);
+    std::string file = soundBaseName(name && name[0] ? name : arc);
+    if (!validSoundName(file)) return 0; // scripts use -1 / nil as "no sound"
     if (G->cb.onSoundPlay && !mute) {
-        G->cb.onSoundPlay("se", slot, arc, soundBaseName(name[0] ? name : arc), vol, false);
+        G->cb.onSoundPlay("se", slot, arc, file, vol, false);
     }
     return 0;
 }
@@ -1871,8 +2091,10 @@ static int snd_BgmPlay(lua_State *L)
     const char *name = optStr(L, 4);
     int vol = optInt(L, 5, 80);
     bool mute = optBool(L, 6, false);
+    std::string file = soundBaseName(name && name[0] ? name : arc);
+    if (!validSoundName(file)) return 0;
     if (G->cb.onSoundPlay && !mute) {
-        G->cb.onSoundPlay("bgm", slot, arc, soundBaseName(name[0] ? name : arc), vol, true);
+        G->cb.onSoundPlay("bgm", slot, arc, file, vol, true);
     }
     return 0;
 }
@@ -3075,6 +3297,17 @@ void LuaUI::update(double dt)
             }
         }
     }
+    // Native "log draw" hook: the backlog script positions its scene-jump
+    // icons and the per-line voice button (hover -> textCursor) inside
+    // onLogDraw -> drawSceneJumpIcon -> FocusAfterCall -> TextFocus.
+    if (d_->initialized && hasFunction("onLogDraw")) {
+        LayerSet *logSet = d_->getSet("messageLog");
+        bool logVisible = false;
+        if (logSet) {
+            for (auto &lp : logSet->layers) if (lp->visible) { logVisible = true; break; }
+        }
+        if (logVisible) d_->callGlobal("onLogDraw", 0, 0, "onLogDraw");
+    }
     if (d_->initialized && hasFunction("isSystemEffect")) {
         if (lua_getglobal(d_->L, "isSystemEffect") == LUA_TFUNCTION) {
             if (lua_pcall(d_->L, 0, 0, 0) != LUA_OK) {
@@ -3363,14 +3596,38 @@ bool LuaUI::getGameState(int id) const
     }
 }
 
-void LuaUI::appendLog(const std::string &name, const std::string &text)
+void LuaUI::appendLog(const std::string &name, const std::string &text, const std::string &voice)
 {
     if (!d_) return;
     std::string line;
     if (!name.empty()) { line = name; if (!text.empty()) line += "　"; }
     line += text;
+    if (d_->logVoices.size() < d_->logLines.size()) d_->logVoices.resize(d_->logLines.size());
     d_->logLines.push_back(line);
-    if (d_->logLines.size() > 200) d_->logLines.erase(d_->logLines.begin());
+    d_->logVoices.push_back(voice);
+    if (d_->logLines.size() > 200) {
+        d_->logLines.erase(d_->logLines.begin());
+        d_->logVoices.erase(d_->logVoices.begin());
+    }
+}
+
+void LuaUI::setLastLogVoice(const std::string &voice)
+{
+    if (!d_ || d_->logLines.empty()) return;
+    if (d_->logVoices.size() < d_->logLines.size()) d_->logVoices.resize(d_->logLines.size());
+    d_->logVoices.back() = voice;
+}
+
+int LuaUI::logCount() const
+{
+    return d_ ? (int)d_->logLines.size() : 0;
+}
+
+std::string LuaUI::logVoiceAt(int idx) const
+{
+    if (!d_ || idx < 0 || idx >= (int)d_->logLines.size()) return std::string();
+    if (idx >= (int)d_->logVoices.size()) return std::string();
+    return d_->logVoices[idx];
 }
 
 void LuaUI::setMessageOpen(bool open)
@@ -3425,6 +3682,13 @@ void LuaUI::setRegistryDword(const char *key, int value)
         d_->registry[key] = value;
         d_->registryDirty = true;
     }
+}
+
+int LuaUI::getRegistryDword(const char *key, int def) const
+{
+    if (!d_ || !key) return def;
+    auto it = d_->registry.find(key);
+    return it == d_->registry.end() ? def : it->second;
 }
 
 void LuaUI::setRegistryDefault(const char *key, int value)

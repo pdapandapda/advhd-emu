@@ -135,6 +135,7 @@ private:
     int readStatePending_ = 0;
     std::string curMsgKey_;
     bool curMsgWasRead_ = true;
+    bool pendingLogVoice_ = false;
     void loadReadState();
     void saveReadState();
     std::string readStatePath() const { return pathJoin(dataDir_, "readstate.txt"); }
@@ -166,6 +167,12 @@ private:
     uint64_t frameStamp_ = 1;
     SDL_Texture *dialogTex_ = nullptr;
     int dialogW_ = 0, dialogH_ = 0;
+    // 1920x1080 frame texture + wide-screen presentation (config "宽屏模式")
+    SDL_Texture *frameTex_ = nullptr;
+    bool useFrameTarget_ = false;
+    int aspectMode_ = 0; // 0 letterbox, 1 full stretch, 2 side cut (cover), 3 no scaling
+    int lastOutW_ = 0, lastOutH_ = 0;
+    int scriptedEvents_ = 0; // scripted test events carry logical coords already
 
     // body text state
     uint64_t lastSerial_ = 0;
@@ -325,6 +332,11 @@ private:
     void audioStopChannel(const std::string &slot, float fade);
     void applyConfig(bool applyFullscreen);
     void toggleFullscreen();
+    void computePresentRect(int ow, int oh, SDL_Rect &dst) const;
+    void presentFrame();
+    void windowToLogical(float wx, float wy, float &lx, float &ly) const;
+    void applyWindowSize(int w, int h);
+    void notifyScreenChanged();
     int latestExistingSlot(int base, int count) const;
     bool capturingShot_ = false;
     bool pendingStopSkip_ = false;
@@ -429,12 +441,27 @@ bool Host::init()
         return false;
     }
     SDL_SetRenderDrawBlendMode(ren_, SDL_BLENDMODE_BLEND);
-    SDL_RenderSetLogicalSize(ren_, SCREEN_W, SCREEN_H);
+    // Render the 1920x1080 logical frame into an offscreen target so the
+    // "宽屏模式" presentation modes (stretch / cover-crop / 1:1) can be applied
+    // when blitting to the window.  Fall back to SDL logical size if the
+    // renderer does not support target textures.
+    frameTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
+    if (frameTex_ && SDL_SetRenderTarget(ren_, frameTex_) == 0) {
+        SDL_SetRenderTarget(ren_, nullptr);
+        SDL_SetTextureBlendMode(frameTex_, SDL_BLENDMODE_NONE);
+        useFrameTarget_ = true;
+    } else {
+        if (frameTex_) { SDL_DestroyTexture(frameTex_); frameTex_ = nullptr; }
+        useFrameTarget_ = false;
+        SDL_RenderSetLogicalSize(ren_, SCREEN_W, SCREEN_H);
+    }
     {
         SDL_RendererInfo ri;
         const char *rn = "?";
         if (SDL_GetRendererInfo(ren_, &ri) == 0 && ri.name) rn = ri.name;
-        logf("ui", "video driver: %s, renderer: %s", SDL_GetCurrentVideoDriver(), rn);
+        int ow = 0, oh = 0;
+        SDL_GetRendererOutputSize(ren_, &ow, &oh);
+        logf("ui", "video driver: %s, renderer: %s, frameTarget=%d output=%dx%d", SDL_GetCurrentVideoDriver(), rn, (int)useFrameTarget_, ow, oh);
     }
 
     if (TTF_Init() != 0) {
@@ -512,7 +539,8 @@ bool Host::init()
                    RQ_UPDATEDATA = 13, RQ_MOUSEMOVE = 14, RQ_ASPECTMODE = 15, RQ_BACKGAME = 16,
                    RQ_AUTOLOADGAME = 17, RQ_LOG_VOICEPLAY = 18, RQ_MINIMIZED = 19, RQ_NISMODE = 20,
                    RQ_SELECTLOADGAME = 21, RQ_SELECTSAVEGAME = 22, RQ_UPDATEBGMCUT = 23, RQ_UPDATEBGV = 24,
-                   RQ_UPDATEMSGSPEED = 25 };
+                   RQ_UPDATEMSGSPEED = 25, RQ_VOICEREPEAT = 26, RQ_WINDOWDBYDSIZE = 27,
+                   RQ_WINDOWMINIMUMSIZE = 28 };
             switch (code) {
             case RQ_GAME_PAUSED:
                 luaPaused_ = true;
@@ -530,6 +558,19 @@ bool Host::init()
             case RQ_QUIT: running_ = false; break;
             case RQ_TITLE: returnToTitle(); break;
             case RQ_SCREENMODE: toggleFullscreen(); break;
+            case RQ_ASPECTMODE:
+                // config System page "宽屏模式": 0 letterbox / 1 full size /
+                // 2 side cut / 3 no scaling
+                aspectMode_ = (arg >= 0 && arg <= 3) ? arg : 0;
+                luaUi_.setRegistryDword("zoomMode", aspectMode_);
+                logf("ui", "aspect mode=%d", aspectMode_);
+                break;
+            case RQ_WINDOWDBYDSIZE:  // 全高清: window client 1920x1080 (clamped)
+                applyWindowSize(1920, 1080);
+                break;
+            case RQ_WINDOWMINIMUMSIZE:  // 通常: window client 1280x720
+                applyWindowSize(1280, 720);
+                break;
             case RQ_SAVEGAME:
                 // script saves 1-based normal slot numbers (1..100)
                 if (arg >= 1 && arg <= kNormalSlotCount) {
@@ -568,6 +609,13 @@ bool Host::init()
                 break;
             }
             case RQ_RESUMEGAME: doLoadFile(resumeSavePath(dataDir_)); break;
+            case RQ_LOG_VOICEPLAY: {
+                // backlog voice replay: arg is the backlog line index
+                std::string v = luaUi_.logVoiceAt(arg);
+                if (opts_.verbose) logf("audio", "backlog voice replay #%d/%d: '%s'", arg, luaUi_.logCount(), v.c_str());
+                if (!v.empty()) audioPlayVoice(v);
+                break;
+            }
             case RQ_SELECTSAVEGAME: {
                 // script reports that a choice menu is being shown: keep a
                 // snapshot of the VM at that ShowChoice instruction.
@@ -716,18 +764,21 @@ bool Host::init()
             luaUi_.setRegistryDword("screenMode", cfg_.fullscreen ? 0 : 1);
             // original game default: the message-window toolbar stays tucked
             // below the bottom edge and slides up when the cursor approaches it
-            // (script's own g_MswMenuHopup / HopOne behaviour)
-            if (!luaUi_.hasRegistryKey("MswMenuHopupDefault")) {
-                // older builds persisted the script's fallback value 0 before the
-                // host ever supplied a default; migrate once so those data dirs
-                // start with the original tucked-toolbar behaviour. The lock
-                // button later toggles MswMenuHopup and that choice is preserved
-                // because the marker key remains in the registry.
+            // (script's own g_MswMenuHopup / HopOne behaviour).
+            // v2: data dirs created by older builds persisted MswMenuHopup=0
+            // (pinned toolbar); reset once to the responsive default.  After
+            // that the toolbar lock button (events 15/16) may toggle it again
+            // and its saved choice is preserved (marker stays at 2).
+            if (luaUi_.getRegistryDword("MswMenuHopupDefault", 0) < 2) {
                 luaUi_.setRegistryDword("MswMenuHopup", 1);
-                luaUi_.setRegistryDword("MswMenuHopupDefault", 1);
+                luaUi_.setRegistryDword("MswMenuHopupDefault", 2);
             } else {
                 luaUi_.setRegistryDefault("MswMenuHopup", 1);
             }
+            // wide-screen (aspect) mode is persisted in the Lua registry
+            aspectMode_ = luaUi_.getRegistryDword("zoomMode", 0);
+            if (aspectMode_ < 0 || aspectMode_ > 3) aspectMode_ = 0;
+            luaUi_.setRegistryDword("zoomMode", aspectMode_);
             // The "return to previous choice" (RtpC) button is enabled only
             // when a choice checkpoint exists.
             luaSelectAvail_ = fileExists(selectSavePath(dataDir_));
@@ -1056,7 +1107,7 @@ void Host::audioPlayVoice(const std::string &file)
 
 void Host::audioPlaySe(const std::string &slot, const std::string &file, const std::string &archive)
 {
-    if (!audioOk_ || file.empty()) return;
+    if (!audioOk_ || file.empty() || file == "-1") return;
     auto it = seSlots_.find(slot);
     if (it != seSlots_.end()) {
         if (it->second.channel >= 0) Mix_HaltChannel(it->second.channel);
@@ -1105,6 +1156,100 @@ void Host::toggleFullscreen()
     logf("ui", "fullscreen=%d", (int)cfg_.fullscreen);
 }
 
+void Host::computePresentRect(int ow, int oh, SDL_Rect &dst) const
+{
+    if (ow <= 0 || oh <= 0) { dst = SDL_Rect{0, 0, 0, 0}; return; }
+    // 宽屏模式 only applies to borderless fullscreen ([无边框窗口]); windowed
+    // mode always scales the frame uniformly to the window (letterboxed).
+    int mode = cfg_.fullscreen ? aspectMode_ : 0;
+    if (mode == 1) {
+        // 全尺寸: stretch the 1920x1080 frame to the whole window
+        dst = SDL_Rect{0, 0, ow, oh};
+    } else if (mode == 2) {
+        // 边缘裁剪: keep aspect, scale to cover, crop the overflow
+        double s = std::max((double)ow / SCREEN_W, (double)oh / SCREEN_H);
+        int w = (int)std::lround(SCREEN_W * s), h = (int)std::lround(SCREEN_H * s);
+        dst = SDL_Rect{(ow - w) / 2, (oh - h) / 2, w, h};
+    } else if (mode == 3) {
+        // 无修正: native 1920x1080 pixels, centered without scaling
+        dst = SDL_Rect{(ow - SCREEN_W) / 2, (oh - SCREEN_H) / 2, SCREEN_W, SCREEN_H};
+    } else {
+        // 信箱模式: letterbox, keep aspect
+        double s = std::min((double)ow / SCREEN_W, (double)oh / SCREEN_H);
+        int w = (int)std::lround(SCREEN_W * s), h = (int)std::lround(SCREEN_H * s);
+        dst = SDL_Rect{(ow - w) / 2, (oh - h) / 2, w, h};
+    }
+}
+
+void Host::presentFrame()
+{
+    if (!useFrameTarget_ || !frameTex_) return;
+    // leave the 1920x1080 frame target first: SDL_GetRendererOutputSize reports
+    // the target dimensions while a render target is active
+    SDL_SetRenderTarget(ren_, nullptr);
+    SDL_RenderSetViewport(ren_, nullptr);
+    int ow = 0, oh = 0;
+    SDL_GetRendererOutputSize(ren_, &ow, &oh);
+    if (ow != lastOutW_ || oh != lastOutH_) logf("ui", "present output %dx%d aspect=%d", ow, oh, aspectMode_);
+    lastOutW_ = ow;
+    lastOutH_ = oh;
+    SDL_SetRenderDrawColor(ren_, 0, 0, 0, 255);
+    SDL_RenderClear(ren_);
+    SDL_Rect dst;
+    computePresentRect(ow, oh, dst);
+    if (dst.w > 0 && dst.h > 0) SDL_RenderCopy(ren_, frameTex_, nullptr, &dst);
+}
+
+void Host::windowToLogical(float wx, float wy, float &lx, float &ly) const
+{
+    if (!useFrameTarget_) {
+        // SDL_RenderSetLogicalSize already converts pointer events to logical coords
+        lx = wx;
+        ly = wy;
+        return;
+    }
+    int ow = lastOutW_, oh = lastOutH_;
+    if (ow <= 0 || oh <= 0) SDL_GetRendererOutputSize(ren_, &ow, &oh);
+    if (ow <= 0 || oh <= 0) { lx = wx; ly = wy; return; }
+    SDL_Rect dst;
+    computePresentRect(ow, oh, dst);
+    if (dst.w <= 0 || dst.h <= 0) { lx = wx; ly = wy; return; }
+    lx = (wx - (float)dst.x) * (float)SCREEN_W / (float)dst.w;
+    ly = (wy - (float)dst.y) * (float)SCREEN_H / (float)dst.h;
+}
+
+void Host::notifyScreenChanged()
+{
+    if (!luaReady_) return;
+    int mode = cfg_.fullscreen ? 0 : 1;
+    luaUi_.setRegistryDword("screenMode", mode);
+    luaUi_.callInt("screenChangeNotification", mode);
+    if (!luaUi_.ok()) logf("lua", "screenChangeNotification error: %s", luaUi_.lastError().c_str());
+}
+
+void Host::applyWindowSize(int w, int h)
+{
+    if (!win_) return;
+    if (cfg_.fullscreen) return; // game size is for windowed mode only
+    // clamp to the usable display area keeping the 16:9 ratio ("如果屏幕尺寸
+    // 未达到规定要求，将自动调整为最接近的尺寸")
+    int dw = w, dh = h;
+    int disp = SDL_GetWindowDisplayIndex(win_);
+    if (disp < 0) disp = 0;
+    SDL_Rect ub;
+    if (SDL_GetDisplayBounds(disp, &ub) == 0 && ub.w > 0 && ub.h > 0) { dw = ub.w; dh = ub.h; }
+    else if (SDL_DisplayMode dm; SDL_GetCurrentDisplayMode(disp, &dm) == 0) { dw = dm.w; dh = dm.h; }
+    if (dw > 0 && dh > 0 && (w > dw || h > dh)) {
+        double sc = std::min((double)dw / w, (double)dh / h);
+        w = std::max(320, (int)(w * sc));
+        h = std::max(180, (int)(h * sc));
+    }
+    SDL_SetWindowSize(win_, w, h);
+    SDL_SetWindowPosition(win_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    logf("ui", "window size -> %dx%d", w, h);
+    notifyScreenChanged();
+}
+
 void Host::applyConfig(bool applyFullscreen)
 {
     game_.autoplayMsgDelay = cfg_.autoDelayCs / 100.0;
@@ -1151,6 +1296,10 @@ void Host::processAudio()
             audioStopBgm(e.fade, e.slot, 1);
             break;
         case AudioEvent::PlayVoice:
+            if (pendingLogVoice_) {
+                luaUi_.setLastLogVoice(e.file);
+                pendingLogVoice_ = false;
+            }
             audioPlayVoice(e.file);
             break;
         case AudioEvent::PlaySe:
@@ -1161,6 +1310,8 @@ void Host::processAudio()
             break;
         }
     }
+    // a newly displayed message without a voice event in the same frame has no voice
+    pendingLogVoice_ = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1463,13 @@ void Host::handleEvent(const SDL_Event &ev)
         }
         return;
     }
+    if (ev.type == SDL_WINDOWEVENT) {
+        if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+            // refresh aspect-dependent script previews (config System page)
+            if (luaReady_ && luaUi_.hasLayerSet("configBase")) notifyScreenChanged();
+        }
+        return;
+    }
     if (ev.type == SDL_KEYDOWN) {
         SDL_Keycode k = ev.key.keysym.sym;
         if (k == SDLK_F11 || (k == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT))) {
@@ -1361,16 +1519,23 @@ void Host::handleEvent(const SDL_Event &ev)
             if (game_.state() == RunState::WaitingChoice) game_.choose(k - SDLK_1);
         }
     } else if (ev.type == SDL_MOUSEMOTION) {
-        // SDL_RenderSetLogicalSize makes SDL deliver mouse events already in
-        // renderer logical coordinates (1920x1080), so use them directly.
-        float lx = (float)ev.motion.x, ly = (float)ev.motion.y;
+        float lx = 0, ly = 0;
+        if (scriptedEvents_ > 0) {
+            --scriptedEvents_;
+            lx = (float)ev.motion.x; ly = (float)ev.motion.y;
+        } else {
+            windowToLogical((float)ev.motion.x, (float)ev.motion.y, lx, ly);
+        }
         mouseX_ = lx;
         mouseY_ = ly;
         if (luaReady_) luaUi_.onMouseMove((int)lx, (int)ly);
         if (overlay_ == Overlay::Config && mouseDown_ && dragSlider_ >= 0) updateConfigSlider(dragSlider_);
     } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
-        float lx = (float)ev.button.x, ly = (float)ev.button.y;
-        logf("ui", "mouse down (%d,%d) btn=%d", ev.button.x, ev.button.y, ev.button.button);
+        float wx = (float)ev.button.x, wy = (float)ev.button.y;
+        float lx = wx, ly = wy;
+        if (scriptedEvents_ > 0) --scriptedEvents_;
+        else windowToLogical(wx, wy, lx, ly);
+        logf("ui", "mouse down (%d,%d) btn=%d", (int)lx, (int)ly, ev.button.button);
         mouseX_ = lx;
         mouseY_ = ly;
         bool consumed = false;
@@ -1403,7 +1568,10 @@ void Host::handleEvent(const SDL_Event &ev)
             }
         }
     } else if (ev.type == SDL_MOUSEBUTTONUP) {
-        float lx = (float)ev.button.x, ly = (float)ev.button.y;
+        float wx = (float)ev.button.x, wy = (float)ev.button.y;
+        float lx = wx, ly = wy;
+        if (scriptedEvents_ > 0) --scriptedEvents_;
+        else windowToLogical(wx, wy, lx, ly);
         mouseX_ = lx;
         mouseY_ = ly;
         if (luaReady_) luaUi_.onMouseUp((int)lx, (int)ly, ev.button.button);
@@ -2894,6 +3062,7 @@ void Host::updateLuaMessageWindow()
         luaMsgName_ = game_.msgName();
         luaUi_.setMessageHidden(false);
         luaUi_.appendLog(game_.msgName(), game_.msgText());
+        pendingLogVoice_ = true; // bind the VM's PlayVoice event (same frame) to this line
         luaUi_.setMessageText(luaMsgName_, std::string());
         {
             // Track whether this message had already been read before now
@@ -3112,6 +3281,7 @@ void Host::renderToast()
 void Host::render()
 {
     ++frameStamp_;
+    if (useFrameTarget_ && frameTex_) SDL_SetRenderTarget(ren_, frameTex_);
     if (movieActive_) {
         renderMovie();
         if (opts_.verbose) {
@@ -3119,6 +3289,7 @@ void Host::render()
             drawTextShaded(status, fontUi_, 20, 16, SDL_Color{180, 200, 220, 200}, 1);
         }
         evictTextures();
+        if (useFrameTarget_) presentFrame();
         return;
     }
     if (game_.state() == RunState::TitleMenu) {
@@ -3152,6 +3323,7 @@ void Host::render()
         std::string status = game_.currentScript() + "  " + std::to_string((int)game_.instructionCount());
         drawTextShaded(status, fontUi_, 20, 16, SDL_Color{180, 200, 220, 200}, 1);
     }
+    if (useFrameTarget_) presentFrame();
 }
 
 void Host::saveScreenshot(const std::string &path)
@@ -3193,6 +3365,7 @@ int Host::run()
             me.type = SDL_MOUSEMOTION;
             me.motion.x = (Sint32)c.x;
             me.motion.y = (Sint32)c.y;
+            ++scriptedEvents_;
             SDL_PushEvent(&me);
             logf("ui", "scripted move at %.2fs (%d,%d)", c.t, c.x, c.y);
         }
@@ -3204,6 +3377,7 @@ int Host::run()
             me.type = SDL_MOUSEMOTION;
             me.motion.x = (Sint32)c.x;
             me.motion.y = (Sint32)c.y;
+            ++scriptedEvents_;
             SDL_PushEvent(&me);
             SDL_zero(me);
             me.type = SDL_MOUSEBUTTONDOWN;
@@ -3212,6 +3386,7 @@ int Host::run()
             me.button.clicks = 1;
             me.button.x = (Sint32)c.x;
             me.button.y = (Sint32)c.y;
+            ++scriptedEvents_;
             SDL_PushEvent(&me);
             SDL_zero(me);
             me.type = SDL_MOUSEBUTTONUP;
@@ -3220,6 +3395,7 @@ int Host::run()
             me.button.clicks = 1;
             me.button.x = (Sint32)c.x;
             me.button.y = (Sint32)c.y;
+            ++scriptedEvents_;
             SDL_PushEvent(&me);
             logf("ui", "scripted %s click at %.2fs (%d,%d)",
                  c.button == SDL_BUTTON_RIGHT ? "right" : "left", c.t, c.x, c.y);

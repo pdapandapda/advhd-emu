@@ -79,7 +79,13 @@ public:
     void setMessageOpen(bool open);
     void setMessageHidden(bool hidden);
     // Append a displayed message to the backlog (messageLog / LogText01).
-    void appendLog(const std::string &name, const std::string &text);
+    // voice = voice file belonging to this line (used by backlog voice replay).
+    void appendLog(const std::string &name, const std::string &text, const std::string &voice = std::string());
+    // Attach a voice file to the most recently appended backlog line.
+    void setLastLogVoice(const std::string &voice);
+    // Voice file recorded for backlog line idx ("" when the line has no voice).
+    std::string logVoiceAt(int idx) const;
+    int logCount() const;
 
     const std::string &lastError() const;
     bool ok() const;
@@ -93,6 +99,7 @@ public:
     std::string getStringVar(int id) const;
     // Lua lua_Registry backing map (engine settings such as screenMode)
     void setRegistryDword(const char *key, int value);
+    int getRegistryDword(const char *key, int def = 0) const;
     void setRegistryDefault(const char *key, int value);
     bool hasRegistryKey(const char *key) const;
     // Persist the script's registry DWORD map (config settings / confirm flags)
