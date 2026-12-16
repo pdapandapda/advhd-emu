@@ -61,11 +61,11 @@ cmake --build build -j8
 
 显示后端：当检测到 `WAYLAND_DISPLAY` 时优先用 SDL2 原生 **Wayland** 驱动创建窗口；
 没有 Wayland 时回退 X11/XWayland。也可用环境变量 `SDL_VIDEODRIVER=wayland|x11` 强制指定。
-渲染器默认 `auto`（优先硬件加速的 OpenGL / OpenGL ES 2，失败才回退软件渲染），可用
-`--renderer opengl|opengles2|software|auto`、环境变量 `ADVHD_RENDERER` 或 `config.txt` 中的
-`renderer=` 指定（例如 RK3588 / Mali 设备上可显式用 `--renderer opengles2`）。启动日志中的
-`video driver: ..., renderer: ...` 会显示实际选中的后端（`opengl`/`opengles2` 为 GPU 加速，
-`software` 为 SDL 软件光栅化）。
+渲染器默认 `auto`，按 **OpenGL ES 2 → OpenGL ES → OpenGL → software** 的优先级依次尝试
+（GLES 均为 GPU 加速，前两者不可用时才回退 OpenGL，最后才回退软件渲染）。可用
+`--renderer auto|opengles2|opengles|opengl|software`、环境变量 `ADVHD_RENDERER` 或 `config.txt`
+中的 `renderer=` 指定（例如 RK3588 / Mali 设备上默认就会选到 `opengles2`）。启动日志中的
+`video driver: ..., renderer: ...` 会显示实际选中的后端。
 全屏可用 `--fullscreen` 启动，或在 Config 的“窗口模式”中选择全屏/窗口，游戏内随时按 **F11** 或
 **Ctrl/Alt+Enter** 切换；全屏状态会写入 `config.txt`。
 
@@ -152,8 +152,9 @@ cmake --build build -j8
                         6=Gallery/CG 7=Gallery/Scene 8=Gallery/Music
 --data-dir <dir>        覆盖数据目录（设置文件与存档）
 --fullscreen            以全屏启动（等价于设置 fullscreen=1）
---renderer <name>       渲染后端：auto | opengl | opengles2 | software（也可用 ADVHD_RENDERER
-                        环境变量或 config.txt 的 renderer= 指定，默认 auto）
+--renderer <name>       渲染后端：auto | opengles2 | opengles | opengl | software（默认 auto：
+                        按 opengles2 → opengles → opengl → software 顺序选择；也可用
+                        ADVHD_RENDERER 环境变量或 config.txt 的 renderer= 指定）
 --overlay <name>        启动后在标题界面打开系统界面：config load save game-menu
                         gallery-cg gallery-scene gallery-music cg-view
 --overlay-delay <sec>   自动/脚本模式下 --overlay 的延迟（默认 0.6）

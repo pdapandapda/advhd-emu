@@ -150,7 +150,7 @@ bool UserConfig::load(const std::string &path)
         else if (k == "fullscreen") fullscreen = atoi(v.c_str()) != 0;
         else if (k == "skipUnread") skipUnread = atoi(v.c_str()) != 0;
         else if (k == "renderer") {
-            if (v == "auto" || v == "opengl" || v == "opengles2" || v == "software") renderer = v;
+            if (v == "auto" || v == "opengl" || v == "opengles" || v == "opengles2" || v == "software") renderer = v;
         }
     }
     if (textSpeed < 10) textSpeed = 10;

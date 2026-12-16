@@ -44,7 +44,7 @@ struct Options {
     std::string moves;
     std::string drags;
     std::string movieTest;
-    std::string renderer; // auto|opengl|opengles2|software (empty: env/config)
+    std::string renderer; // auto|opengles2|opengles|opengl|software (empty: env/config)
     std::string rdrags;   // scripted right-button drags (gesture tests)
     double overlayDelay = 0.6;
     bool continueAtStart = false;
@@ -478,9 +478,10 @@ bool Host::init()
         }
         for (auto &c : req) c = (char)tolower((unsigned char)c);
         if (req == "gl") req = "opengl";
-        else if (req == "gles" || req == "gles2" || req == "opengles") req = "opengles2";
+        else if (req == "gles" || req == "gles1" || req == "opengles") req = "opengles";
+        else if (req == "gles2" || req == "glesv2" || req == "opengles2") req = "opengles2";
         else if (req == "sw" || req == "cpu") req = "software";
-        if (req != "opengl" && req != "opengles2" && req != "software") req = "auto";
+        if (req != "opengl" && req != "opengles" && req != "opengles2" && req != "software") req = "auto";
 
         // SDL2 selects a backend by name through SDL_HINT_RENDER_DRIVER.
         auto tryRenderer = [&](const char *drv, Uint32 flags) -> SDL_Renderer * {
@@ -492,19 +493,25 @@ bool Host::init()
             }
             return r;
         };
-        if (req == "opengl" || req == "opengles2") {
-            const char *drv = req == "opengl" ? "opengl" : "opengles2";
-            ren_ = tryRenderer(drv, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-            if (!ren_) ren_ = tryRenderer(drv, SDL_RENDERER_ACCELERATED);
-            if (!ren_) {
-                logf("ui", "requested renderer '%s' failed, falling back to auto", drv);
-            }
-        } else if (req == "software") {
+        auto tryGpu = [&](const char *drv) -> SDL_Renderer * {
+            SDL_Renderer *r = tryRenderer(drv, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+            if (!r) r = tryRenderer(drv, SDL_RENDERER_ACCELERATED);
+            return r;
+        };
+        if (req == "software") {
             ren_ = tryRenderer("software", 0);
+        } else if (req != "auto") {
+            ren_ = tryGpu(req.c_str());
+            if (!ren_) logf("ui", "requested renderer '%s' failed, falling back to auto priority", req.c_str());
         }
         if (!ren_) {
-            ren_ = tryRenderer(nullptr, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-            if (!ren_) ren_ = tryRenderer(nullptr, SDL_RENDERER_ACCELERATED);
+            // Default priority: OpenGL ES 2 > OpenGL ES > OpenGL > software.
+            static const char *const kPriority[] = {"opengles2", "opengles", "opengl"};
+            for (const char *drv : kPriority) {
+                if (req == drv) continue; // already tried above
+                ren_ = tryGpu(drv);
+                if (ren_) break;
+            }
             if (!ren_) ren_ = tryRenderer("software", 0);
             if (!ren_) ren_ = tryRenderer(nullptr, 0);
         }
@@ -4028,7 +4035,7 @@ void printUsage(const char *argv0)
            "  --shot-interval <sec>  screenshot interval (default 1.0)\n"
            "  --width <w> --height <h>  window size (default 1280x720)\n"
            "  --fullscreen          start in fullscreen (also toggled with F11 / Alt+Enter)\n"
-           "  --renderer <name>     rendering backend: auto | opengl | opengles2 | software\n"
+           "  --renderer <name>     rendering backend: auto | opengles2 | opengles | opengl | software\n"
            "                         (also ADVHD_RENDERER env or config.txt renderer=)\n"
            "  --no-audio --no-typewriter --log --verbose\n"
            "  --dump-script <name>   disassemble a ws2 script and exit\n",

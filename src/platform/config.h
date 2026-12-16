@@ -13,7 +13,7 @@ struct UserConfig {
     int autoDelayCs = 12;    // autoplay delay in 1/100 s (4..60)
     bool fullscreen = false;
     bool skipUnread = true;
-    std::string renderer = "auto"; // auto | opengl | opengles2 | software
+    std::string renderer = "auto"; // auto | opengles2 | opengles | opengl | software
 
     bool load(const std::string &path);
     bool save(const std::string &path) const;
