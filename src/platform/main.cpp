@@ -45,6 +45,7 @@ struct Options {
     std::string drags;
     std::string movieTest;
     std::string renderer; // auto|opengl|opengles2|software (empty: env/config)
+    std::string rdrags;   // scripted right-button drags (gesture tests)
     double overlayDelay = 0.6;
     bool continueAtStart = false;
     double autosaveAt = -1.0;
@@ -297,14 +298,22 @@ private:
         int stage = 0;
         double nextT = 0;
         bool done = false;
+        int button = SDL_BUTTON_LEFT;
     };
     std::vector<ScriptedClick> clicks_;
     std::vector<ScriptedClick> rclicks_;
     std::vector<ScriptedClick> moves_;
     std::vector<ScriptedDrag> drags_;
+    std::vector<ScriptedDrag> rdrags_;
     void parseClicks(const std::string &spec, std::vector<ScriptedClick> &out, int button = SDL_BUTTON_LEFT);
     void parseMoves(const std::string &spec);
     void parseDrags(const std::string &spec, std::vector<ScriptedDrag> &out);
+    // right-button gesture swipe tracking
+    bool rButtonTracking_ = false;
+    bool rGestureEnabled_ = false;
+    int rStartX_ = 0, rStartY_ = 0;
+    int rGestureDir_ = -1;
+    double rDownTime_ = 0.0;
 
     // movie playback (PlayMovie / ED.dat)
     MoviePlayer movie_;
@@ -579,6 +588,8 @@ bool Host::init()
     parseClicks(opts_.rclicks, rclicks_, SDL_BUTTON_RIGHT);
     parseMoves(opts_.moves);
     parseDrags(opts_.drags, drags_);
+    parseDrags(opts_.rdrags, rdrags_);
+    for (auto &d : rdrags_) d.button = SDL_BUTTON_RIGHT;
 
     if (!opts_.noAudio) {
         if (Mix_Init(MIX_INIT_OGG) & MIX_INIT_OGG) {
@@ -1640,6 +1651,17 @@ void Host::handleEvent(const SDL_Event &ev)
         mouseX_ = lx;
         mouseY_ = ly;
         if (luaReady_) luaUi_.onMouseMove((int)lx, (int)ly);
+        if (rButtonTracking_ && rGestureEnabled_) {
+            int dx = (int)lx - rStartX_, dy = (int)ly - rStartY_;
+            const int kGestureThreshold = 60;
+            if (rGestureDir_ < 0 && (std::abs(dx) >= kGestureThreshold || std::abs(dy) >= kGestureThreshold)) {
+                if (std::abs(dx) >= std::abs(dy)) rGestureDir_ = dx > 0 ? 1 : 3; // right / left
+                else rGestureDir_ = dy > 0 ? 2 : 0;                             // down / up
+                if (opts_.verbose) logf("ui", "gesture direction=%d (%d,%d)", rGestureDir_, (int)lx, (int)ly);
+            }
+            double elapsedMs = (nowSec() - rDownTime_) * 1000.0;
+            luaUi_.setGestureOverlay(rGestureDir_ >= 0 ? rGestureDir_ : 0, rGestureDir_ >= 0, (int)elapsedMs);
+        }
         if (overlay_ == Overlay::Config && mouseDown_ && dragSlider_ >= 0) updateConfigSlider(dragSlider_);
     } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
         float wx = (float)ev.button.x, wy = (float)ev.button.y;
@@ -1649,6 +1671,27 @@ void Host::handleEvent(const SDL_Event &ev)
         logf("ui", "mouse down (%d,%d) btn=%d", (int)lx, (int)ly, ev.button.button);
         mouseX_ = lx;
         mouseY_ = ly;
+        bool consumes = false;
+        // Right-button swipe gestures (Config -> Gesture): when the script's
+        // isGesture("system") allows gestures, defer the right press until
+        // release; a swipe fires onGesture(dir) instead of a plain right click.
+        if (ev.button.button == SDL_BUTTON_RIGHT && luaReady_ && !opts_.legacyUi &&
+            overlay_ == Overlay::None && !luaPaused_ && !luaModalWait_ &&
+            game_.state() != RunState::TitleMenu && game_.state() != RunState::Idle &&
+            game_.state() != RunState::Ended && luaUi_.hasFunction("isGesture")) {
+            bool isBool = false, ret = false;
+            if (luaUi_.callStringIntRet("isGesture", "system", 0, isBool, ret) && isBool && ret) {
+                rButtonTracking_ = true;
+                rGestureEnabled_ = true;
+                rStartX_ = (int)lx;
+                rStartY_ = (int)ly;
+                rGestureDir_ = -1;
+                rDownTime_ = nowSec();
+                luaUi_.setGestureOverlay(0, false, 0);
+                if (opts_.verbose) logf("ui", "gesture tracking start (%d,%d)", (int)lx, (int)ly);
+                consumes = true;
+            }
+        }
         bool consumed = false;
         // A mouse click while the script's skip mode is active stops skipping
         // (SetStopSkip is the script's hook for the native engine). Defer the
@@ -1656,11 +1699,15 @@ void Host::handleEvent(const SDL_Event &ev)
         // toggle still toggles skip off instead of being re-enabled; the press
         // that cancels skip must not also advance the message.
         bool wasSkipping = luaReady_ && luaUi_.getGameState(12); // LUA_STATE_MSGSKIP
+        if (consumes) {
+            // right-button press is tracked for swipe gestures (no Lua dispatch yet)
+        } else {
         if (wasSkipping) {
             pendingStopSkip_ = true;
             if (ev.button.button == SDL_BUTTON_LEFT) consumed = true;
         }
         if (luaReady_) consumed = luaUi_.onMouseDown((int)lx, (int)ly, ev.button.button) || consumed;
+        }
         if (ev.button.button == SDL_BUTTON_LEFT) {
             mouseDown_ = true;
             mouseDownTime_ = nowSec();
@@ -1685,6 +1732,25 @@ void Host::handleEvent(const SDL_Event &ev)
         else windowToLogical(wx, wy, lx, ly);
         mouseX_ = lx;
         mouseY_ = ly;
+        if (ev.button.button == SDL_BUTTON_RIGHT && rButtonTracking_ && rGestureEnabled_) {
+            rButtonTracking_ = false;
+            rGestureEnabled_ = false;
+            luaUi_.setGestureOverlay(0, false, 0);
+            if (rGestureDir_ >= 0) {
+                if (opts_.verbose) logf("ui", "fire gesture dir=%d", rGestureDir_);
+                bool ok = luaUi_.callOnGesture(rGestureDir_);
+                if (!ok && opts_.verbose) logf("lua", "onGesture error: %s", luaUi_.lastError().c_str());
+            } else {
+                // no swipe: plain right click keeps its script behaviour.
+                // Only one script event is delivered: the script's system
+                // onRButtonUp already routes to onRButtonDownMessageWindow,
+                // and delivering both down and up toggles the message window
+                // twice (ending in the original state).
+                if (luaReady_) luaUi_.onMouseUp((int)lx, (int)ly, SDL_BUTTON_RIGHT);
+            }
+            rGestureDir_ = -1;
+            return;
+        }
         if (luaReady_) luaUi_.onMouseUp((int)lx, (int)ly, ev.button.button);
         if (pendingStopSkip_) {
             pendingStopSkip_ = false;
@@ -3564,62 +3630,68 @@ int Host::run()
             if (c.done || now - startTime_ < c.t) continue;
             injectClick(c);
         }
-        // scripted drags (slider / drag tests): "t:x1,y1>x2,y2;..."
-        for (auto &d : drags_) {
-            if (d.done) continue;
-            double el = now - startTime_;
-            if (el < d.t) continue;
-            auto pushMotion = [&](int x, int y, Uint32 state) {
-                SDL_Event me;
-                SDL_zero(me);
-                me.type = SDL_MOUSEMOTION;
-                me.motion.x = (Sint32)x;
-                me.motion.y = (Sint32)y;
-                me.motion.state = state;
-                ++scriptedEvents_;
-                SDL_PushEvent(&me);
-            };
-            if (d.stage == 0) {
-                pushMotion(d.x1, d.y1, 0);
-                SDL_Event me;
-                SDL_zero(me);
-                me.type = SDL_MOUSEBUTTONDOWN;
-                me.button.button = SDL_BUTTON_LEFT;
-                me.button.state = SDL_PRESSED;
-                me.button.clicks = 1;
-                me.button.x = (Sint32)d.x1;
-                me.button.y = (Sint32)d.y1;
-                ++scriptedEvents_;
-                SDL_PushEvent(&me);
-                d.stage = 1;
-                d.nextT = el + 0.06;
-                logf("ui", "scripted drag start at %.2fs (%d,%d)->(%d,%d)", d.t, d.x1, d.y1, d.x2, d.y2);
-            } else if (d.stage == 1) {
-                if (el < d.nextT) continue;
-                double total = 0.25;
-                double frac = (el - d.t - 0.06) / total;
-                if (frac >= 1.0) {
-                    pushMotion(d.x2, d.y2, SDL_BUTTON_LMASK);
+        // scripted drags (slider / gesture tests): "t:x1,y1>x2,y2;..."
+        auto processDrags = [&](std::vector<ScriptedDrag> &list) {
+            for (auto &d : list) {
+                if (d.done) continue;
+                double el = now - startTime_;
+                if (el < d.t) continue;
+                bool right = d.button == SDL_BUTTON_RIGHT;
+                Uint32 mask = right ? SDL_BUTTON_RMASK : SDL_BUTTON_LMASK;
+                auto pushMotion = [&](int x, int y, Uint32 state) {
                     SDL_Event me;
                     SDL_zero(me);
-                    me.type = SDL_MOUSEBUTTONUP;
-                    me.button.button = SDL_BUTTON_LEFT;
-                    me.button.state = SDL_RELEASED;
-                    me.button.clicks = 1;
-                    me.button.x = (Sint32)d.x2;
-                    me.button.y = (Sint32)d.y2;
+                    me.type = SDL_MOUSEMOTION;
+                    me.motion.x = (Sint32)x;
+                    me.motion.y = (Sint32)y;
+                    me.motion.state = state;
                     ++scriptedEvents_;
                     SDL_PushEvent(&me);
-                    d.done = true;
-                    logf("ui", "scripted drag end at %.2fs (%d,%d)", el, d.x2, d.y2);
-                } else {
-                    int x = d.x1 + (int)std::lround((d.x2 - d.x1) * frac);
-                    int y = d.y1 + (int)std::lround((d.y2 - d.y1) * frac);
-                    pushMotion(x, y, SDL_BUTTON_LMASK);
-                    d.nextT = el + 0.016;
+                };
+                if (d.stage == 0) {
+                    pushMotion(d.x1, d.y1, 0);
+                    SDL_Event me;
+                    SDL_zero(me);
+                    me.type = SDL_MOUSEBUTTONDOWN;
+                    me.button.button = (Uint8)d.button;
+                    me.button.state = SDL_PRESSED;
+                    me.button.clicks = 1;
+                    me.button.x = (Sint32)d.x1;
+                    me.button.y = (Sint32)d.y1;
+                    ++scriptedEvents_;
+                    SDL_PushEvent(&me);
+                    d.stage = 1;
+                    d.nextT = el + 0.06;
+                    logf("ui", "scripted %s drag start at %.2fs (%d,%d)->(%d,%d)", right ? "right" : "left", d.t, d.x1, d.y1, d.x2, d.y2);
+                } else if (d.stage == 1) {
+                    if (el < d.nextT) continue;
+                    double total = 0.25;
+                    double frac = (el - d.t - 0.06) / total;
+                    if (frac >= 1.0) {
+                        pushMotion(d.x2, d.y2, mask);
+                        SDL_Event me;
+                        SDL_zero(me);
+                        me.type = SDL_MOUSEBUTTONUP;
+                        me.button.button = (Uint8)d.button;
+                        me.button.state = SDL_RELEASED;
+                        me.button.clicks = 1;
+                        me.button.x = (Sint32)d.x2;
+                        me.button.y = (Sint32)d.y2;
+                        ++scriptedEvents_;
+                        SDL_PushEvent(&me);
+                        d.done = true;
+                        logf("ui", "scripted %s drag end at %.2fs (%d,%d)", right ? "right" : "left", el, d.x2, d.y2);
+                    } else {
+                        int x = d.x1 + (int)std::lround((d.x2 - d.x1) * frac);
+                        int y = d.y1 + (int)std::lround((d.y2 - d.y1) * frac);
+                        pushMotion(x, y, mask);
+                        d.nextT = el + 0.016;
+                    }
                 }
             }
-        }
+        };
+        processDrags(drags_);
+        processDrags(rdrags_);
 
         // resume VM after a Lua UI menu closed
         if (!luaPaused_ && !luaModalWait_ && game_.state() == RunState::WaitingLua) game_.resumeFromLua();
@@ -3694,6 +3766,10 @@ int Host::run()
                     // refresh once the message window animation has settled
                     selectRefreshFrames_ = 120;
                 }
+            }
+            if (rButtonTracking_ && rGestureEnabled_) {
+                double el = (nowSec() - rDownTime_) * 1000.0;
+                luaUi_.setGestureOverlay(rGestureDir_ >= 0 ? rGestureDir_ : 0, rGestureDir_ >= 0, (int)el);
             }
             luaUi_.update(dt);
             updateLuaMessageWindow();
@@ -3945,6 +4021,7 @@ void printUsage(const char *argv0)
            "  --click <spec>         inject left clicks (headless UI test), e.g. \"1.5:607,956;2.1:440,270\"\n"
            "  --rclick <spec>        inject right clicks (same spec format as --click)\n"
            "  --drag <spec>          inject left-button drags: \"t:x1,y1>x2,y2;...\"\n"
+           "  --rdrag <spec>         inject right-button drags (gesture tests, same format)\n"
            "  --movie-test <file>    play a movie file directly at startup (e.g. ED.DAT) and exit when done\n"
            "  --duration <sec>       quit after N seconds\n"
            "  --shots <dir>          save periodic PNG screenshots to dir\n"
@@ -3980,6 +4057,7 @@ int main(int argc, char **argv)
         else if (a == "--rclick") o.rclicks = next();
         else if (a == "--move") { if (i + 1 < argc) o.moves = argv[++i]; }
         else if (a == "--drag") { if (i + 1 < argc) o.drags = argv[++i]; }
+        else if (a == "--rdrag") { if (i + 1 < argc) o.rdrags = argv[++i]; }
         else if (a == "--movie-test") o.movieTest = next();
         else if (a == "--continue") o.continueAtStart = true;
         else if (a == "--autosave-at") o.autosaveAt = atof(next().c_str());

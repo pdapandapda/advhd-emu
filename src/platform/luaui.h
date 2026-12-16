@@ -72,6 +72,11 @@ public:
     bool callStringIntRet(const char *name, const std::string &a, int b, bool &isBool, bool &ret);
     bool callBool(const char *name, bool v);
     bool getGlobalBool(const char *name) const;
+    // Right-button swipe gesture fired: calls the script's onGesture("system", 0, dir, ...)
+    // dir: 0=up, 1=right, 2=down, 3=left.
+    bool callOnGesture(int dir);
+    // Per-frame gesture overlay hint state (pushed into updateOverlay()).
+    void setGestureOverlay(int dir, bool active, int elapsedMs);
 
     // VM bridge for the script message window
     void setGameState(int id, bool v);

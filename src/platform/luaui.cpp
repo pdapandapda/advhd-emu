@@ -176,6 +176,10 @@ struct LuaUIImpl {
     double t0 = 0, now = 0;
 
     int mouseX = 0, mouseY = 0;
+    // gesture hint overlay state (native right-button drag -> updateOverlay)
+    int gestureDir = 0;
+    bool gestureActive = false;
+    int gestureElapsedMs = 0;
     bool paused = false;
     bool menuExecute = false;
     int currentInput = 0; // CURRENT_INPUT_MOUSE
@@ -1983,6 +1987,7 @@ static int ac_GetCursorPos(lua_State *L)
     return 2;
 }
 static int ac_SetCursor(lua_State *L) { return 0; }
+static int ac_IsMove(lua_State *L) { lua_pushboolean(L, 0); return 1; }
 static int ac_AutoCursor(lua_State *L) { return 0; }
 static int ac_new(lua_State *L)
 {
@@ -2898,6 +2903,7 @@ static const luaL_Reg kLayersMethods[] = {
 
 static const luaL_Reg kAutoCursorMethods[] = {
     {"GetCursorPos", ac_GetCursorPos},
+    {"IsMove", ac_IsMove},
     {"SetCursor", ac_SetCursor},
     {"AutoCursor", ac_AutoCursor},
     {"delete", ac_delete},
@@ -3395,9 +3401,9 @@ void LuaUI::update(double dt)
     if (d_->initialized && hasFunction("updateOverlay")) {
         lua_getglobal(d_->L, "updateOverlay");
         if (lua_isfunction(d_->L, -1)) {
-            lua_pushinteger(d_->L, 0);
-            lua_pushboolean(d_->L, 0);
-            lua_pushinteger(d_->L, 0);
+            lua_pushinteger(d_->L, d_->gestureDir);
+            lua_pushboolean(d_->L, d_->gestureActive ? 1 : 0);
+            lua_pushinteger(d_->L, d_->gestureElapsedMs);
             if (lua_pcall(d_->L, 3, 0, 0) != LUA_OK) {
                 const char *m = lua_tostring(d_->L, -1);
                 if (d_->ok) {
@@ -3603,6 +3609,29 @@ bool LuaUI::callStringInt(const char *name, const std::string &a, int b)
     if (lua_pcall(d_->L, 2, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
     return true;
 }
+bool LuaUI::callOnGesture(int dir)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, "onGesture");
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushstring(d_->L, "system");
+    lua_pushinteger(d_->L, 0);
+    lua_pushinteger(d_->L, dir);
+    lua_pushinteger(d_->L, 0);
+    lua_pushinteger(d_->L, 0);
+    lua_pushinteger(d_->L, 0);
+    if (lua_pcall(d_->L, 6, 0, 0) != LUA_OK) { d_->setErr("onGesture"); return false; }
+    return true;
+}
+
+void LuaUI::setGestureOverlay(int dir, bool active, int elapsedMs)
+{
+    if (!d_) return;
+    d_->gestureDir = dir;
+    d_->gestureActive = active;
+    d_->gestureElapsedMs = elapsedMs;
+}
+
 bool LuaUI::callStringIntRet(const char *name, const std::string &a, int b, bool &isBool, bool &ret)
 {
     isBool = false;
