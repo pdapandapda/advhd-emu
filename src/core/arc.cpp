@@ -1,0 +1,274 @@
+#include "arc.h"
+#include "util.h"
+
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ---------------------------------------------------------------------------
+// ArcArchive
+// ---------------------------------------------------------------------------
+ArcArchive::~ArcArchive()
+{
+    if (data_ && data_ != MAP_FAILED) munmap(data_, size_);
+}
+
+bool ArcArchive::open(const std::string &path)
+{
+    path_ = path;
+    size_t slash = path.find_last_of('/');
+    baseName_ = lowerAscii(slash == std::string::npos ? path : path.substr(slash + 1));
+
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 8) {
+        ::close(fd);
+        return false;
+    }
+    size_ = (size_t)st.st_size;
+    void *p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) {
+        size_ = 0;
+        return false;
+    }
+    data_ = (uint8_t *)p;
+
+    auto rd32 = [&](size_t off) -> uint32_t {
+        uint32_t v;
+        memcpy(&v, data_ + off, 4);
+        return v;
+    };
+
+    uint32_t count = rd32(0);
+    uint32_t indexSize = rd32(4);
+    uint64_t dataStart = 8ull + indexSize;
+    if (dataStart > size_ || count > 1000000) {
+        logf("arc", "%s: not an AdvHD ARC (count=%u index=%u)", path.c_str(), count, indexSize);
+        return false;
+    }
+
+    entries_.reserve(count);
+    size_t off = 8;
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (off + 8 > dataStart) { ok = false; break; }
+        uint32_t size = rd32(off);
+        uint32_t rel = rd32(off + 4);
+        off += 8;
+        // UTF-16LE name terminated by 00 00
+        size_t s = off;
+        while (off + 2 <= dataStart && !(data_[off] == 0 && data_[off + 1] == 0)) off += 2;
+        if (off + 2 > dataStart) { ok = false; break; }
+        std::string name = lowerAscii(utf16leToUtf8(data_ + s, off - s));
+        off += 2;
+
+        ArcEntry e;
+        e.name = name;
+        e.offset = dataStart + rel;
+        e.size = size;
+        if (e.offset + e.size > size_) {
+            // tolerate truncated tail entry but do not index it
+            e.size = 0;
+        }
+        entries_.push_back(std::move(e));
+    }
+    if (!ok) {
+        logf("arc", "%s: index table truncated (%u entries parsed)", path.c_str(), (unsigned)entries_.size());
+    }
+    index_.reserve(entries_.size() * 2);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].size > 0 || true) index_.emplace(entries_[i].name, i);
+    }
+    return true;
+}
+
+const ArcEntry *ArcArchive::find(const std::string &lowerName) const
+{
+    auto it = index_.find(lowerName);
+    if (it == index_.end()) return nullptr;
+    return &entries_[it->second];
+}
+
+// ---------------------------------------------------------------------------
+// ResourceManager
+// ---------------------------------------------------------------------------
+bool ResourceManager::init(const std::string &gameDir)
+{
+    gameDir_ = gameDir;
+    if (!gameDir_.empty() && gameDir_.back() == '/') gameDir_.pop_back();
+
+    DIR *d = opendir(gameDir_.c_str());
+    if (!d) {
+        logf("arc", "cannot open game directory: %s", gameDir_.c_str());
+        return false;
+    }
+    std::vector<std::string> files;
+    while (struct dirent *de = readdir(d)) {
+        std::string n = de->d_name;
+        if (endsWithCI(n, ".arc")) files.push_back(n);
+    }
+    closedir(d);
+    std::sort(files.begin(), files.end());
+
+    for (auto &f : files) {
+        auto a = std::make_unique<ArcArchive>();
+        std::string full = gameDir_ + "/" + f;
+        if (!a->open(full)) continue;
+        const ArcArchive *ptr = a.get();
+        byName_[a->baseName()] = ptr;
+        archiveNames_.push_back(a->baseName());
+        archives_.push_back(std::move(a));
+    }
+    if (archives_.empty()) {
+        logf("arc", "no usable .arc archives in %s", gameDir_.c_str());
+        return false;
+    }
+    logf("arc", "loaded %zu archives from %s", archives_.size(), gameDir_.c_str());
+    return true;
+}
+
+const ArcArchive *ResourceManager::archive(const std::string &baseLower) const
+{
+    auto it = byName_.find(baseLower);
+    return it == byName_.end() ? nullptr : it->second;
+}
+
+void ResourceManager::buildOrder(const std::string &lname, ResKind kind, std::vector<const ArcArchive *> &out) const
+{
+    out.clear();
+    auto add = [&](const char *base) {
+        const ArcArchive *a = archive(base);
+        if (a && std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a);
+    };
+
+    std::vector<std::string> prefs;
+    if (kind == ResKind::Script) {
+        prefs = {"advhd.arc", "rio.arc", "rio1.arc", "script2.arc", "script.arc"};
+    } else if (kind == ResKind::Graphic) {
+        if (startsWith(lname, "sys_")) prefs = {"advhd.arc"};
+        else if (startsWith(lname, "efmsk_") || startsWith(lname, "layer")) prefs = {"chip1.arc"};
+        else if (startsWith(lname, "bg")) prefs = {"chip3.arc"};
+        else if (startsWith(lname, "tg")) prefs = {"chip4.arc"};
+        else if (startsWith(lname, "fc") || startsWith(lname, "ee0") || startsWith(lname, "ee1") || startsWith(lname, "ev_")) prefs = {"chip5.arc"};
+        else if (startsWith(lname, "ee2") || startsWith(lname, "ee3") || startsWith(lname, "ee4")) prefs = {"chip6.arc"};
+        else if (startsWith(lname, "day") || startsWith(lname, "ef") || startsWith(lname, "est") ||
+                 startsWith(lname, "im") || startsWith(lname, "manpu")) prefs = {"advhd.arc", "chip2.arc"};
+        else if (startsWith(lname, "taiken")) prefs = {"graphic.arc"};
+        else prefs = {"chip2.arc", "chip3.arc", "chip4.arc", "chip5.arc", "chip6.arc",
+                      "graphic.arc", "sysgraphic.arc", "advhd.arc", "chip1.arc"};
+    } else if (kind == ResKind::Sound) {
+        if (startsWith(lname, "bgm")) prefs = {"bgm.arc"};
+        else if (startsWith(lname, "bgv")) prefs = {"se.arc"};
+        else if (startsWith(lname, "systemvoice") || startsWith(lname, "configvoice")) prefs = {"sysvoice.arc"};
+        else if (startsWith(lname, "se")) prefs = {"se.arc", "se1.arc"};
+        else prefs = {"voice.arc", "voice1.arc", "se.arc", "sysvoice.arc", "bgm.arc"};
+    }
+    for (auto &p : prefs) add(p.c_str());
+    // fallback: everything else, original arc name order first (advhd, rio, rio1 ...)
+    for (auto &up : archives_) {
+        const ArcArchive *a = up.get();
+        if (std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a);
+    }
+}
+
+bool ResourceManager::locate(const std::string &name, ResKind kind,
+                             const ArcArchive *&arcOut, const ArcEntry *&entOut) const
+{
+    std::string lname = lowerAscii(name);
+    std::vector<const ArcArchive *> order;
+    buildOrder(lname, kind, order);
+    for (auto *a : order) {
+        const ArcEntry *e = a->find(lname);
+        if (e) {
+            arcOut = a;
+            entOut = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResourceManager::read(const std::string &name, ResKind kind, std::vector<uint8_t> &out)
+{
+    const ArcArchive *a = nullptr;
+    const ArcEntry *e = nullptr;
+    if (locate(name, kind, a, e)) {
+        const uint8_t *p = a->data() + e->offset;
+        out.assign(p, p + e->size);
+        return true;
+    }
+    // last resort: plain file inside the game directory (e.g. ED.dat)
+    std::string direct = gameDir_ + "/" + name;
+    FILE *f = fopen(direct.c_str(), "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz > 0) {
+            out.resize((size_t)sz);
+            if (fread(out.data(), 1, out.size(), f) != out.size()) out.clear();
+        }
+        fclose(f);
+        return !out.empty();
+    }
+    return false;
+}
+
+bool ResourceManager::readFromArchive(const std::string &arcName, const std::string &name, ResKind fallbackKind,
+                                      std::vector<uint8_t> &out)
+{
+    if (!arcName.empty() && !name.empty()) {
+        std::string base = lowerAscii(arcName);
+        size_t slash = base.find_last_of("\\/");
+        if (slash != std::string::npos) base = base.substr(slash + 1);
+        if (base.size() < 4 || base.substr(base.size() - 4) != ".arc") base += ".arc";
+        const ArcArchive *a = archive(base);
+        if (a) {
+            const ArcEntry *e = a->find(lowerAscii(name));
+            if (e) {
+                const uint8_t *p = a->data() + e->offset;
+                out.assign(p, p + e->size);
+                return true;
+            }
+        }
+    }
+    return read(name, fallbackKind, out);
+}
+
+bool ResourceManager::readScript(const std::string &name, std::vector<uint8_t> &out, std::string *sourceArc)
+{
+    std::string n = name;
+    if (!endsWithCI(n, ".ws2")) n += ".ws2";
+    std::string lname = lowerAscii(n);
+    const ArcArchive *a = nullptr;
+    const ArcEntry *e = nullptr;
+    if (!locate(lname, ResKind::Script, a, e)) return false;
+    const uint8_t *p = a->data() + e->offset;
+    out.assign(p, p + e->size);
+    // undo ROR2 obfuscation
+    for (auto &b : out) b = (uint8_t)((b >> 2) | (b << 6));
+    if (sourceArc) *sourceArc = a->baseName();
+    return true;
+}
+
+bool ResourceManager::exists(const std::string &name, ResKind kind) const
+{
+    const ArcArchive *a = nullptr;
+    const ArcEntry *e = nullptr;
+    return locate(name, kind, a, e);
+}
+
+std::vector<std::string> ResourceManager::listMembers(const std::string &arcBaseLower) const
+{
+    std::vector<std::string> out;
+    const ArcArchive *a = archive(arcBaseLower);
+    if (!a) return out;
+    out.reserve(a->entries().size());
+    for (auto &e : a->entries()) out.push_back(e.name);
+    return out;
+}

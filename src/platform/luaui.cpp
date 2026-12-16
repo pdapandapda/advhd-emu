@@ -1,0 +1,3613 @@
+// AdvHD legacy Lua UI runtime: executes the game's own Lua scripts on an
+// embedded Lua 5.3 VM and renders the resulting layer tree with SDL2.
+#include "luaui.h"
+#include "config.h"
+#include "core/pna.h"
+#include "core/util.h"
+#include "core/arc.h"
+
+#include <SDL_image.h>
+#include <SDL_ttf.h>
+
+extern "C" {
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+}
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+
+// ---------------------------------------------------------------------------
+// constants shared with the Lua scripts
+// ---------------------------------------------------------------------------
+enum LuaLayerType { LAYER_STD = 0, LAYER_PNA = 1, LAYER_EMOTE = 2, LAYER_LIVE2D = 3, LAYER_SPINE = 4, LAYER_EFFEKSEER = 5, LAYER_NULL = 6, LAYER_TEXT = 7, LAYER_REF = 8 };
+enum LuaParam { PARAM_POS = 0, PARAM_SIZE = 1, PARAM_COLOR = 2, PARAM_SCALE = 3, PARAM_RECT = 4, PARAM_ROTATE = 5, PARAM_CENTERZ = 6 };
+enum LuaEffect { EFFECT_POS = 0, EFFECT_COLOR = 1, EFFECT_SCALE = 2, EFFECT_ROTATE = 3 };
+enum LuaTransition { TRANS_NORMAL = 0, TRANS_ERASE = 1 };
+enum LuaRequest {
+    REQ_CHANGELANGUAGE = 1, REQ_GAME_PAUSED, REQ_GAME_UNPAUSED, REQ_RESUMEGAME, REQ_RTSNAP,
+    REQ_SAVEGAME, REQ_LOADGAME, REQ_QUICKSAVEGAME, REQ_QUICKLOADGAME, REQ_TITLE, REQ_QUIT,
+    REQ_SCREENMODE, REQ_UPDATEDATA, REQ_MOUSEMOVE, REQ_ASPECTMODE, REQ_BACKGAME,
+    REQ_AUTOLOADGAME, REQ_LOG_VOICEPLAY, REQ_MINIMIZED, REQ_NISMODE, REQ_SELECTLOADGAME,
+    REQ_SELECTSAVEGAME, REQ_UPDATEBGMCUT, REQ_UPDATEBGV, REQ_UPDATEMSGSPEED,
+    REQ_VOICEREPEAT, REQ_WINDOWDBYDSIZE, REQ_WINDOWMINIMUMSIZE
+};
+enum LuaState {
+    ST_DISABLEDATA = 1, ST_ENABLELOAD, ST_ENABLELOG, ST_ENABLEQLOAD, ST_ENABLESELECTLOAD,
+    ST_ENABLESKIP, ST_ENABLEVOICEREPEAT, ST_MSGAUTO, ST_MSGCTRLSKIP, ST_MSGHIDE,
+    ST_MSGOPEN, ST_MSGSKIP, ST_TRANSITION
+};
+enum LuaKey {
+    KEY_UP = 1000, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, KEY_SPACE, KEY_PAGEUP,
+    KEY_PAGEDOWN, KEY_HOME, KEY_END
+};
+
+struct ColorF { float r = 1, g = 1, b = 1, a = 1; };
+
+struct Effect {
+    std::string name;
+    int type = 0;
+    float d[4] = {0, 0, 0, 0};
+    int mode = 0;
+    double dur = 0, delay = 0;
+    double t0 = 0;
+    bool active = false;
+    bool started = false;
+    float base[4] = {0, 0, 0, 0};
+    bool haveBase = false;
+    int extra = 0;
+};
+
+struct SubLayer {
+    int id = 0;
+    const PnaLayer *pna = nullptr;      // borrowed from Layer::pna (stable)
+    std::string pngFile;                // for standalone textures (archive member)
+    std::string absPath;                // for textures loaded from disk (thumbnails)
+    std::vector<uint8_t> pngBytes;      // for STD/ref copied images (rare)
+    bool visible = true;
+    float x = 0, y = 0;                 // POS (relative to layer origin)
+    float w = 0, h = 0;                 // SIZE
+    ColorF color;
+    float sx = 1, sy = 1;               // SCALE
+    float rot = 0;
+    bool hasRect = false;
+    float rect[4] = {0, 0, 0, 0};
+    bool hitTest = false;
+    float hitThresh = 0.01f;
+    // defaults (from PNA record) for initSubLayer reset
+    float defX = 0, defY = 0, defW = 0, defH = 0;
+    std::vector<Effect> effects;
+};
+
+struct Layer {
+    std::string key;
+    int type = LAYER_STD;
+    bool visible = true;
+    float x = 0, y = 0;                 // POS
+    float w = 0, h = 0;                 // SIZE
+    float sx = 1, sy = 1;               // SCALE
+    float rot = 0;
+    ColorF color;
+    std::shared_ptr<PnaFile> pna;       // PNA backing
+    std::string pnaFile;                // lowercase pna name
+    std::string parent;
+    std::vector<SubLayer> subs;
+    std::unordered_map<int, int> subIdx;
+    // text layer
+    bool isText = false;
+    std::string text;
+    std::string fontName;
+    int fontSize = 32;
+    float textColor[4] = {1, 1, 1, 1};
+    float textEdge[4] = {0, 0, 0, 1};
+    float textScale = 1.f;
+    int textFrame = 0;
+    float textMargin = 0.f;
+    uint32_t textARGB = 0xFFFFFFFF, edgeARGB = 0xFF000000;
+    bool textHasColor = false;
+    std::vector<Effect> effects;
+    // log text layer state
+    int logStart = 0;
+    bool isLog = false;
+    bool isThumbnail = false;
+    // movie placeholder
+    std::string movieFile;
+};
+
+struct Transition {
+    bool active = false;
+    bool erase = false;
+    int mode = 0, dir = 0, type = 0;
+    double t0 = 0, dur = 0;
+    int cbRef = -1;
+    float alpha = 1.f;
+};
+
+struct LayerSet {
+    std::string name;
+    std::vector<std::unique_ptr<Layer>> layers;
+    std::unordered_map<std::string, Layer *> byKey;
+    Transition trans;
+    bool hasSnap = false;
+};
+
+struct FontInfo {
+    std::string name;
+    int size = 32;
+    int frame = 0;
+    uint32_t color = 0xFFFFFFFF;
+    uint32_t edge = 0xFF000000;
+    float a = 1.f, b = 1.f;
+};
+
+static const int SCREEN_W = 1920;
+static const int SCREEN_H = 1080;
+
+struct LuaUIImpl;
+
+// ---------------------------------------------------------------------------
+struct LuaUIImpl {
+    lua_State *L = nullptr;
+    ResourceManager *res = nullptr;
+    SDL_Renderer *ren = nullptr;
+    std::string gameDir, dataDir, fontPath;
+    LuaUI::Callbacks cb;
+    bool ok = true;
+    bool logOn = false;
+    bool initialized = false;
+    std::string lastError;
+    double t0 = 0, now = 0;
+
+    int mouseX = 0, mouseY = 0;
+    bool paused = false;
+    bool menuExecute = false;
+    int currentInput = 0; // CURRENT_INPUT_MOUSE
+
+    // layer sets (order = draw order)
+    std::vector<std::unique_ptr<LayerSet>> sets;
+    std::unordered_map<std::string, LayerSet *> setMap;
+    std::string overlaySet;
+
+    // snapshots (name -> exists). Rendering is simplified: we only track them.
+    std::set<std::string> snaps;
+
+    // caches
+    std::unordered_map<std::string, std::shared_ptr<PnaFile>> pnaCache;
+    std::unordered_map<std::string, PnaFile *> pnaFail; // dummy marker
+    std::unordered_map<std::string, SDL_Texture *> texCache;
+    std::set<std::string> texFailed;
+    std::unordered_map<std::string, SDL_Texture *> textTex;
+    std::unordered_map<int, TTF_Font *> fonts;
+    std::unordered_map<std::string, FontInfo> fontInfo;
+
+    // persistency / engine state
+    std::unordered_map<std::string, int> registry;
+    bool registryDirty = false;
+    std::vector<std::string> logLines;
+    int logPageLines = 4;
+    std::unordered_map<int, bool> flags;
+    std::unordered_map<int, double> vars;
+    std::unordered_map<int, std::string> strs;
+    std::unordered_map<int, bool> state;
+    std::unordered_map<std::string, int> soundVolOverride;
+    bool soundMute = false;
+    std::map<std::string, std::string> soundSlots; // slot -> file
+    std::string selectTextOverride[16];
+
+    // helpers ---------------------------------------------------------------
+    double elapsed() const { return now - t0; }
+
+    LayerSet *getSet(const char *name)
+    {
+        if (!name) return nullptr;
+        auto it = setMap.find(name);
+        return it == setMap.end() ? nullptr : it->second;
+    }
+    LayerSet *ensureSet(const char *name)
+    {
+        LayerSet *s = getSet(name);
+        if (s) return s;
+        auto up = std::make_unique<LayerSet>();
+        up->name = name;
+        LayerSet *p = up.get();
+        sets.push_back(std::move(up));
+        setMap[p->name] = p;
+        return p;
+    }
+    void eraseSet(const std::string &name)
+    {
+        auto it = setMap.find(name);
+        if (it == setMap.end()) return;
+        LayerSet *s = it->second;
+        setMap.erase(it);
+        for (auto sit = sets.begin(); sit != sets.end(); ++sit) {
+            if (sit->get() == s) { sets.erase(sit); break; }
+        }
+        snaps.erase(name);
+    }
+    // Input focus: when a modal script menu (title, config, gallery, dialog,
+    // messageLog, ...) is open, only the newest such layer set receives input;
+    // otherwise events go to the "system" message window layer set.
+    LayerSet *inputSet()
+    {
+        for (int i = (int)sets.size() - 1; i >= 0; --i) {
+            LayerSet *s = sets[i].get();
+            if (s->name == "system" || s->name == "overlay") continue;
+            if (s->layers.empty()) continue;
+            bool anyVis = false;
+            for (auto &lp : s->layers) if (lp->visible) { anyVis = true; break; }
+            if (anyVis) return s;
+        }
+        return getSet("system");
+    }
+
+    static Layer *findLayer(LayerSet *s, const char *key)
+    {
+        if (!s || !key) return nullptr;
+        auto it = s->byKey.find(key);
+        return it == s->byKey.end() ? nullptr : it->second;
+    }
+    Layer *findLayer(const char *setName, const char *key)
+    {
+        return findLayer(getSet(setName), key);
+    }
+    static SubLayer *findSub(Layer *l, int id)
+    {
+        if (!l) return nullptr;
+        auto it = l->subIdx.find(id);
+        if (it == l->subIdx.end()) return nullptr;
+        return &l->subs[it->second];
+    }
+    void log(const char *fmt, ...)
+    {
+        char buf[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        logf("lua", "%s", buf);
+    }
+
+    // PNA / textures --------------------------------------------------------
+    std::shared_ptr<PnaFile> loadPna(const std::string &fileName)
+    {
+        std::string key = lowerAscii(fileName);
+        auto it = pnaCache.find(key);
+        if (it != pnaCache.end()) return it->second;
+        if (pnaFail.count(key)) return nullptr;
+        std::vector<uint8_t> bytes;
+        if (!res->read(key, ResKind::Graphic, bytes)) {
+            // try as stored name
+            if (!res->read(fileName, ResKind::Graphic, bytes)) {
+                pnaFail[key] = nullptr;
+                log("PNA not found: %s", fileName.c_str());
+                return nullptr;
+            }
+        }
+        auto pf = std::make_shared<PnaFile>();
+        if (!parsePna(bytes, *pf)) {
+            pnaFail[key] = nullptr;
+            log("PNA parse failed: %s", fileName.c_str());
+            return nullptr;
+        }
+        pnaCache[key] = pf;
+        return pf;
+    }
+
+    SDL_Texture *getPnaTexture(const std::string &pnaFile, int subId)
+    {
+        std::string key = pnaFile + "#" + std::to_string(subId);
+        auto it = texCache.find(key);
+        if (it != texCache.end()) return it->second;
+        if (texFailed.count(key)) return nullptr;
+        auto pf = loadPna(pnaFile);
+        const PnaLayer *pl = nullptr;
+        if (pf && subId >= 0 && subId < (int)pf->layers.size() && !pf->layers[subId].png.empty())
+            pl = &pf->layers[subId];
+        if (!pl || pl->png.empty()) {
+            texFailed.insert(key);
+            return nullptr;
+        }
+        SDL_Texture *t = makeTexture(pl->png);
+        if (!t) { texFailed.insert(key); return nullptr; }
+        texCache[key] = t;
+        return t;
+    }
+
+    SDL_Texture *makeTexture(const std::vector<uint8_t> &bytes)
+    {
+        if (bytes.empty()) return nullptr;
+        SDL_RWops *rw = SDL_RWFromConstMem(bytes.data(), (int)bytes.size());
+        if (!rw) return nullptr;
+        SDL_Surface *surf = IMG_Load_RW(rw, 1);
+        if (!surf) return nullptr;
+        SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
+        SDL_FreeSurface(surf);
+        if (t) {
+            SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+            SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+#endif
+        }
+        return t;
+    }
+
+    SDL_Texture *getFileTexture(const std::string &path)
+    {
+        std::string key = "file#" + path;
+        auto it = texCache.find(key);
+        if (it != texCache.end()) return it->second;
+        // Save thumbnails are written while the page is open; do not cache
+        // misses for disk files (a later save recreates the same path).
+        std::string tmp;
+        if (!readWholeFile(path, tmp) || tmp.empty()) return nullptr;
+        SDL_Texture *t = makeTexture(std::vector<uint8_t>(tmp.begin(), tmp.end()));
+        if (!t) return nullptr;
+        texCache[key] = t;
+        return t;
+    }
+
+    SDL_Texture *getStdTexture(const std::string &key, const std::vector<uint8_t> *bytes, const std::string &file)
+    {
+        auto it = texCache.find(key);
+        if (it != texCache.end()) return it->second;
+        if (texFailed.count(key)) return nullptr;
+        std::vector<uint8_t> tmp;
+        if (bytes && !bytes->empty()) tmp = *bytes;
+        else if (!file.empty()) {
+            if (!res->read(file, ResKind::Graphic, tmp)) { texFailed.insert(key); return nullptr; }
+        } else { texFailed.insert(key); return nullptr; }
+        SDL_Texture *t = makeTexture(tmp);
+        if (!t) { texFailed.insert(key); return nullptr; }
+        texCache[key] = t;
+        return t;
+    }
+
+    static void imgSize(const std::vector<uint8_t> &bytes, int &w, int &h)
+    {
+        w = h = 0;
+        SDL_RWops *rw = SDL_RWFromConstMem(bytes.data(), (int)bytes.size());
+        if (!rw) return;
+        SDL_Surface *s = IMG_Load_RW(rw, 1);
+        if (!s) return;
+        w = s->w; h = s->h;
+        SDL_FreeSurface(s);
+    }
+
+    // layer setup -----------------------------------------------------------
+    Layer *addLayer(LayerSet *s, const char *key)
+    {
+        // replace existing layer with same key
+        removeLayer(s, key);
+        auto up = std::make_unique<Layer>();
+        up->key = key;
+        Layer *p = up.get();
+        s->layers.push_back(std::move(up));
+        s->byKey[p->key] = p;
+        return p;
+    }
+    void removeLayer(LayerSet *s, const char *key)
+    {
+        if (!s || !key) return;
+        // Removing a layer also removes all layers parented to it (the game
+        // scripts treat null parent layers as containers for whole pages).
+        std::vector<std::string> children;
+        for (auto &lp : s->layers) {
+            if (lp->parent == key) children.push_back(lp->key);
+        }
+        for (auto &ck : children) removeLayer(s, ck.c_str());
+        auto it = s->byKey.find(key);
+        if (it == s->byKey.end()) return;
+        Layer *l = it->second;
+        s->byKey.erase(it);
+        for (auto lit = s->layers.begin(); lit != s->layers.end(); ++lit) {
+            if (lit->get() == l) { s->layers.erase(lit); break; }
+        }
+    }
+    bool buildPnaLayer(Layer *l, const std::string &file)
+    {
+        auto pf = loadPna(file);
+        if (!pf) return false;
+        l->type = LAYER_PNA;
+        l->pna = pf;
+        l->pnaFile = lowerAscii(file);
+        l->w = (float)pf->canvasW;
+        l->h = (float)pf->canvasH;
+        l->subs.clear();
+        l->subIdx.clear();
+        for (int i = 0; i < (int)pf->layers.size(); ++i) {
+            const PnaLayer &rec = pf->layers[i];
+            if (rec.png.empty()) continue;
+            SubLayer sub;
+            sub.id = i; // sublayer identifier = PNA record index
+            sub.pna = &rec;
+            sub.defX = sub.x = (float)rec.x;
+            sub.defY = sub.y = (float)rec.y;
+            sub.defW = sub.w = (float)rec.w;
+            sub.defH = sub.h = (float)rec.h;
+            sub.visible = false; // sublayers are shown via initSubLayer / bt_init
+            l->subIdx[sub.id] = (int)l->subs.size();
+            l->subs.push_back(std::move(sub));
+        }
+        return true;
+    }
+    void resetSub(SubLayer &sub, bool visibleFlag)
+    {
+        sub.visible = visibleFlag;
+        sub.x = sub.defX;
+        sub.y = sub.defY;
+        sub.w = sub.defW;
+        sub.h = sub.defH;
+        sub.color = ColorF();
+        sub.sx = sub.sy = 1.f;
+        sub.rot = 0.f;
+        sub.hasRect = false;
+        sub.rect[0] = sub.rect[1] = sub.rect[2] = sub.rect[3] = 0;
+        sub.hitTest = false;
+    }
+
+    void worldOrigin(const LayerSet *s, Layer *l, float &ox, float &oy, bool &vis, float &alpha, float &scaleX, float &scaleY)
+    {
+        float px = 0, py = 0;
+        bool pv = true;
+        float pa = 1.f, psx = 1.f, psy = 1.f;
+        if (!l->parent.empty()) {
+            Layer *p = nullptr;
+            auto it = s->byKey.find(l->parent);
+            if (it != s->byKey.end()) p = it->second;
+            if (p && p != l) worldOrigin(s, p, px, py, pv, pa, psx, psy);
+        }
+        ox = px + l->x;
+        oy = py + l->y;
+        vis = pv && l->visible;
+        alpha = pa * l->color.a;
+        scaleX = psx * l->sx;
+        scaleY = psy * l->sy;
+    }
+
+    // hit testing -----------------------------------------------------------
+    int hitTestSet(LayerSet *s, float mx, float my)
+    {
+        if (!s) return -1;
+        for (int li = (int)s->layers.size() - 1; li >= 0; --li) {
+            Layer *l = s->layers[li].get();
+            if (!l->visible) continue;
+            float ox, oy, a, scx, scy;
+            bool vis;
+            worldOrigin(s, l, ox, oy, vis, a, scx, scy);
+            if (!vis || a <= 0.003f) continue;
+            for (int si = 0; si < (int)l->subs.size(); ++si) {
+                SubLayer &sub = l->subs[si];
+                if (!sub.hitTest || !sub.visible) continue;
+                float x = ox + sub.x * scx;
+                float y = oy + sub.y * scy;
+                float w = sub.w * sub.sx * scx;
+                float h = sub.h * sub.sy * scy;
+                if (mx >= x && my >= y && mx < x + w && my < y + h) return sub.id;
+            }
+        }
+        return -1;
+    }
+
+    // Lua helpers -----------------------------------------------------------
+    void setErr(const char *what)
+    {
+        const char *msg = lua_tostring(L, -1);
+        lastError = std::string(what ? what : "lua") + ": " + (msg ? msg : "?");
+        ok = false;
+        log("ERROR %s", lastError.c_str());
+        lua_pop(L, 1);
+    }
+    bool callGlobal(const char *fn, int nargs, int nres, const char *what)
+    {
+        if (!L) return false;
+        lua_getglobal(L, fn);
+        if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return false; }
+        lua_insert(L, -(nargs + 1));
+        if (lua_pcall(L, nargs, nres, 0) != LUA_OK) {
+            setErr(what ? what : fn);
+            return false;
+        }
+        return true;
+    }
+
+    // rendering -------------------------------------------------------------
+    void renderLayerSet(LayerSet *s);
+    void renderLayer(LayerSet *s, Layer *l);
+    void drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy, float alpha, float scx, float scy);
+    void drawText(Layer *l, float ox, float oy, float alpha, float scx, float scy);
+    TTF_Font *getFont(int px);
+    SDL_Texture *renderTextTexture(const std::string &text, int px, uint32_t argb, int wrapW = 1800);
+    void parseFontSetText(const std::vector<std::string> &args);
+    void tickEffects(double dt);
+    void tickTransitions(double dt);
+    void applyEffect(Effect &e, float *vals, int nvals, bool toLayer, Layer *l, SubLayer *sub);
+};
+
+static LuaUIImpl *G = nullptr;
+
+// ---------------------------------------------------------------------------
+// small utility
+// ---------------------------------------------------------------------------
+static const char *optStr(lua_State *L, int i, const char *def = "")
+{
+    if (lua_isnoneornil(L, i)) return def;
+    const char *s = lua_tostring(L, i);
+    return s ? s : def;
+}
+static int optInt(lua_State *L, int i, int def = 0)
+{
+    if (lua_isnoneornil(L, i)) return def;
+    return (int)lua_tointeger(L, i);
+}
+static double optNum(lua_State *L, int i, double def = 0.0)
+{
+    if (lua_isnoneornil(L, i)) return def;
+    return lua_tonumber(L, i);
+}
+static bool optBool(lua_State *L, int i, bool def = false)
+{
+    if (lua_isnoneornil(L, i)) return def;
+    if (lua_isboolean(L, i)) return lua_toboolean(L, i);
+    if (lua_isnumber(L, i)) return lua_tonumber(L, i) != 0.0;
+    return lua_toboolean(L, i) != 0;
+}
+
+// create an empty instance table with metatable class stored in registry
+static int newInstance(lua_State *L, const char *classReg)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, classReg);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// lua_Layers methods
+// ---------------------------------------------------------------------------
+static bool parseSetKey(lua_State *L, int idx, LayerSet *&s, Layer *&l)
+{
+    const char *setName = optStr(L, idx);
+    const char *key = optStr(L, idx + 1);
+    s = G->getSet(setName);
+    l = G->findLayer(s, key);
+    return s != nullptr;
+}
+
+static int ll_add(lua_State *L)
+{
+    const char *name = optStr(L, 2);
+    if (G->getSet(name)) { lua_pushboolean(L, 0); return 1; }
+    G->ensureSet(name);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_remove(lua_State *L)
+{
+    G->eraseSet(optStr(L, 2));
+    return 0;
+}
+static int ll_removeLayer(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (s) G->removeLayer(s, optStr(L, 3));
+    return 0;
+}
+static int ll_insertLayer(lua_State *L)
+{
+    // insertLayer(setName, key, type, arcName, fileName, flag)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    int type = optInt(L, 4, LAYER_STD);
+    const char *arcName = optStr(L, 5);
+    const char *fileName = optStr(L, 6);
+    (void)arcName;
+    LayerSet *s = G->ensureSet(setName);
+    if (type == LAYER_PNA || endsWithCI(fileName, ".pna")) {
+        auto up = std::make_unique<Layer>();
+        up->key = key;
+        Layer *l = up.get();
+        G->removeLayer(s, key);
+        if (!G->buildPnaLayer(l, fileName)) {
+            // try fallback: if fileName empty use arcName
+            if (!arcName[0] || !G->buildPnaLayer(l, arcName)) {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+        }
+        s->layers.push_back(std::move(up));
+        s->byKey[l->key] = l;
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    // LAYER_STD: single image file
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_STD;
+    std::vector<uint8_t> bytes;
+    if (!G->res->read(fileName, ResKind::Graphic, bytes)) {
+        // try lowercase
+        if (!G->res->read(lowerAscii(fileName), ResKind::Graphic, bytes)) {
+            G->removeLayer(s, key);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+    }
+    int iw = 0, ih = 0;
+    G->imgSize(bytes, iw, ih);
+    l->w = (float)iw;
+    l->h = (float)ih;
+    SubLayer sub;
+    sub.id = 0;
+    sub.pngFile = lowerAscii(fileName);
+    sub.pngBytes = std::move(bytes);
+    sub.defX = sub.x = 0;
+    sub.defY = sub.y = 0;
+    sub.defW = sub.w = (float)iw;
+    sub.defH = sub.h = (float)ih;
+    sub.visible = true;
+    l->subs.push_back(std::move(sub));
+    l->subIdx[0] = 0;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_insertPNARefLayer(lua_State *L)
+{
+    // insertPNARefLayer(setName, key, srcLayerKey, subId, visible)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    const char *srcKey = optStr(L, 4);
+    int subId = optInt(L, 5, -1);
+    int visible = optInt(L, 6, 1);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *src = G->findLayer(s, srcKey);
+    if (!src) { lua_pushboolean(L, 0); return 1; }
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_REF; // internal marker
+    l->pna = src->pna;
+    l->pnaFile = src->pnaFile;
+    l->w = src->w;
+    l->h = src->h;
+    SubLayer *srcSub = G->findSub(src, subId);
+    SubLayer sub;
+    sub.id = subId;
+    if (srcSub) {
+        sub.pna = srcSub->pna;
+        sub.pngFile = srcSub->pngFile;
+        sub.defW = sub.w = srcSub->defW;
+        sub.defH = sub.h = srcSub->defH;
+    } else if (l->pna) {
+        const PnaLayer *pl = (subId >= 0 && subId < (int)l->pna->layers.size() && !l->pna->layers[subId].png.empty())
+                                 ? &l->pna->layers[subId]
+                                 : nullptr;
+        if (pl) {
+            sub.pna = pl;
+            sub.defW = sub.w = (float)pl->w;
+            sub.defH = sub.h = (float)pl->h;
+        }
+    }
+    sub.defX = sub.x = 0;
+    sub.defY = sub.y = 0;
+    sub.visible = visible != 0;
+    l->subs.push_back(std::move(sub));
+    l->subIdx[subId] = 0;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_insertNullLayer(lua_State *L)
+{
+    // insertNullLayer(setName, key, w, h, visible, ?)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    float w = (float)optNum(L, 4, 0);
+    float h = (float)optNum(L, 5, 0);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_NULL;
+    l->w = w;
+    l->h = h;
+    l->visible = optBool(L, 6, true);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_insertTextLayer(lua_State *L)
+{
+    // insertTextLayer(setName, key, w, h, marginL, marginT, marginR, marginB, lineMargin, flag)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_TEXT;
+    l->isText = true;
+    l->x = 0;
+    l->y = 0;
+    l->w = (float)optNum(L, 4, 0);
+    l->h = (float)optNum(L, 5, 0);
+    l->textMargin = (float)optNum(L, 9, 0); // line margin
+    l->visible = true;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_insertMovieLayer(lua_State *L)
+{
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_NULL;
+    l->movieFile = optStr(L, 4);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_logIndexByIdx(lua_State *L)
+{
+    // getIndexLogLayerText(setName, key, line) -> log line index
+    lua_pushinteger(L, optInt(L, 4, -1));
+    return 1;
+}
+static int ll_logRectByIdx(lua_State *L)
+{
+    // getLogTextRectIndex(setName, key, line, ?) -> x, y, w, h
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    return 4;
+}
+static int ll_initSubLayer(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int subId = optInt(L, 4, -1);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) {
+        bool keepVis = sub->visible;
+        bool vis = true;
+        bool hasFlag = !lua_isnoneornil(L, 5);
+        if (hasFlag) vis = optBool(L, 5, true);
+        G->resetSub(*sub, vis);
+        // Scripts use initSubLayer(sub, 0) to reset parameters of a group of
+        // sublayers without changing visibility (e.g. the ConfigBase logo loop
+        // resets 19..26 with 0 after showing the shield 26 with 1).  Only an
+        // explicit flag=1 makes a sublayer visible; flag=0 keeps its current
+        // visibility so pre-shown sublayers are not hidden.
+        if (hasFlag && !vis) sub->visible = keepVis;
+    }
+    lua_pushboolean(L, sub != nullptr);
+    return 1;
+}
+static int ll_setSubLayerVisible(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int subId = optInt(L, 4, -1);
+    bool v = optBool(L, 5, true);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) sub->visible = v;
+    return 0;
+}
+static int ll_setSubLayerParam(lua_State *L)
+{
+    // setSubLayerParam(setName, key, subId, param, a,b,c,d)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int subId = optInt(L, 4, -1);
+    int param = optInt(L, 5, -1);
+    float a = (float)optNum(L, 6, 0), b = (float)optNum(L, 7, 0);
+    float c = (float)optNum(L, 8, 0), d = (float)optNum(L, 9, 0);
+    SubLayer *sub = G->findSub(l, subId);
+    if (!sub) return 0;
+    switch (param) {
+    case PARAM_POS: sub->x = a; sub->y = b; break;
+    case PARAM_SIZE: sub->w = a; sub->h = b; break;
+    case PARAM_COLOR: sub->color.r = a; sub->color.g = b; sub->color.b = c; sub->color.a = d; break;
+    case PARAM_SCALE: sub->sx = a; sub->sy = b; break;
+    case PARAM_RECT: sub->hasRect = true; sub->rect[0] = a; sub->rect[1] = b; sub->rect[2] = c; sub->rect[3] = d; break;
+    case PARAM_ROTATE: sub->rot = a; break;
+    default: break;
+    }
+    return 0;
+}
+static int ll_getSubLayerParam(lua_State *L)
+{
+    // getSubLayerParam(setName, key, subId, param, a,b,c,d) -> 4 values
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int subId = optInt(L, 4, -1);
+    int param = optInt(L, 5, -1);
+    float a = (float)optNum(L, 6, 0), b = (float)optNum(L, 7, 0);
+    float c = (float)optNum(L, 8, 0), d = (float)optNum(L, 9, 0);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) {
+        switch (param) {
+        case PARAM_POS: a = sub->x; b = sub->y; c = 0; d = 0; break;
+        case PARAM_SIZE: a = sub->w; b = sub->h; c = 0; d = 0; break;
+        case PARAM_COLOR: a = sub->color.r; b = sub->color.g; c = sub->color.b; d = sub->color.a; break;
+        case PARAM_SCALE: a = sub->sx; b = sub->sy; c = 1; d = 0; break;
+        case PARAM_RECT: if (sub->hasRect) { a = sub->rect[0]; b = sub->rect[1]; c = sub->rect[2]; d = sub->rect[3]; } break;
+        case PARAM_ROTATE: a = sub->rot; break;
+        default: break;
+        }
+    }
+    lua_pushnumber(L, a);
+    lua_pushnumber(L, b);
+    lua_pushnumber(L, c);
+    lua_pushnumber(L, d);
+    return 4;
+}
+static int ll_setSubLayerHitTest(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int subId = optInt(L, 4, -1);
+    int mode = optInt(L, 5, 0);
+    float thr = (float)optNum(L, 6, 0.01);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) { sub->hitTest = mode != 0; sub->hitThresh = thr; }
+    return 0;
+}
+static int ll_insertLogLayer(lua_State *L)
+{
+    // insertLogLayer(setName, key, w, h, marginL, marginT, marginR, marginB, lineMargin, flag)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_TEXT;
+    l->isText = true;
+    l->isLog = true;
+    l->x = 0;
+    l->y = 0;
+    l->w = (float)optNum(L, 4, 0);
+    l->h = (float)optNum(L, 5, 0);
+    l->fontSize = 28;
+    l->textARGB = 0xFFFFFFFF;
+    l->textHasColor = true;
+    l->textColor[0] = l->textColor[1] = l->textColor[2] = l->textColor[3] = 1.f;
+    l->textScale = 1.f;
+    l->logStart = 0;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static Layer *findLogLayer(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l && l->isLog) return l;
+    return l;
+}
+static int ll_getLogTextInfo(lua_State *L)
+{
+    Layer *l = findLogLayer(L);
+    int total = (int)G->logLines.size();
+    int page = G->logPageLines;
+    int start = l ? l->logStart : 0;
+    (void)start;
+    lua_pushinteger(L, total);
+    lua_pushinteger(L, 0);
+    lua_pushinteger(L, page);
+    lua_pushinteger(L, 0);
+    return 4;
+}
+static int ll_setLogTextStart(lua_State *L)
+{
+    Layer *l = findLogLayer(L);
+    int start = optInt(L, 4, 0);
+    if (l) l->logStart = start;
+    return 0;
+}
+static int ll_logHitText(lua_State *L)
+{
+    lua_pushinteger(L, -1);
+    return 1;
+}
+static int ll_pageUpLogText(lua_State *L)
+{
+    lua_pushinteger(L, G->logPageLines);
+    return 1;
+}
+static int ll_onWheelMouseLogLayer(lua_State *L)
+{
+    Layer *l = findLogLayer(L);
+    int delta = optInt(L, 4, 0);
+    if (l) {
+        l->logStart -= delta;
+        int total = (int)G->logLines.size();
+        if (l->logStart < 0) l->logStart = 0;
+        if (l->logStart > total) l->logStart = total;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+static int ll_insertThumbnailLayer(lua_State *L)
+{
+    // insertThumbnailLayer(setName, key, filePath, flag)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    const char *path = optStr(L, 4);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_STD;
+    SDL_Surface *surf = path[0] ? IMG_Load(path) : nullptr;
+    int iw = 0, ih = 0;
+    if (surf) { iw = surf->w; ih = surf->h; SDL_FreeSurface(surf); }
+    if (iw <= 0 || ih <= 0) {
+        // no thumbnail file yet (empty slot): do not create a layer
+        G->removeLayer(s, key);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    // The engine scales save thumbnails into the 288x162 slot window
+    // (GameInfo getSaveInfo); the script only sets the layer position.
+    const float thumbW = 288.f, thumbH = 162.f;
+    l->w = thumbW;
+    l->h = thumbH;
+    l->isThumbnail = true;
+    SubLayer sub;
+    sub.id = 0;
+    sub.absPath = path;
+    sub.defX = sub.x = 0;
+    sub.defY = sub.y = 0;
+    sub.defW = sub.w = thumbW;
+    sub.defH = sub.h = thumbH;
+    sub.visible = true;
+    l->subs.push_back(std::move(sub));
+    l->subIdx[0] = 0;
+    lua_pushboolean(L, iw > 0);
+    return 1;
+}
+static int ll_deleteThumbnail(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (s) G->removeLayer(s, optStr(L, 3));
+    return 0;
+}
+static int ll_insertNullGeneric(lua_State *L)
+{
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_NULL;
+    l->w = (float)optNum(L, 4, 0);
+    l->h = (float)optNum(L, 5, 0);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_clearHitTestAll(lua_State *L)
+{
+    // clearHitTestAll(setName, key): drop hit-test flags of the given layer
+    // (the scripts use it when hiding/removing a page without deleting it).
+    LayerSet *s = nullptr;
+    Layer *l = nullptr;
+    if (!lua_isnoneornil(L, 2)) parseSetKey(L, 2, s, l);
+    if (l) {
+        for (auto &sub : l->subs) sub.hitTest = false;
+    } else if (s) {
+        for (auto &lp : s->layers)
+            for (auto &sub : lp->subs) sub.hitTest = false;
+    } else {
+        for (auto &sp : G->sets) {
+            for (auto &lp : sp->layers)
+                for (auto &sub : lp->subs) sub.hitTest = false;
+        }
+    }
+    return 0;
+}
+static int ll_setParam(lua_State *L)
+{
+    // setParam(setName, key, param, a,b,c,d)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int param = optInt(L, 4, -1);
+    float a = (float)optNum(L, 5, 0), b = (float)optNum(L, 6, 0);
+    float c = (float)optNum(L, 7, 0), d = (float)optNum(L, 8, 0);
+    if (!l) return 0;
+    switch (param) {
+    case PARAM_POS: l->x = a; l->y = b; break;
+    case PARAM_SIZE: l->w = a; l->h = b; break;
+    case PARAM_COLOR: l->color.r = a; l->color.g = b; l->color.b = c; l->color.a = d; break;
+    case PARAM_SCALE: l->sx = a; l->sy = b; break;
+    case PARAM_ROTATE: l->rot = a; break;
+    default: break;
+    }
+    return 0;
+}
+static int ll_getParam(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int param = optInt(L, 4, -1);
+    float a = (float)optNum(L, 5, 0), b = (float)optNum(L, 6, 0);
+    float c = (float)optNum(L, 7, 0), d = (float)optNum(L, 8, 0);
+    if (l) {
+        switch (param) {
+        case PARAM_POS: a = l->x; b = l->y; c = 0; d = 0; break;
+        case PARAM_SIZE: a = l->w; b = l->h; c = 0; d = 0; break;
+        case PARAM_COLOR: a = l->color.r; b = l->color.g; c = l->color.b; d = l->color.a; break;
+        case PARAM_SCALE: a = l->sx; b = l->sy; c = 1; d = 0; break;
+        case PARAM_ROTATE: a = l->rot; break;
+        default: break;
+        }
+    }
+    lua_pushnumber(L, a);
+    lua_pushnumber(L, b);
+    lua_pushnumber(L, c);
+    lua_pushnumber(L, d);
+    return 4;
+}
+static int ll_setVisible(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l) l->visible = optBool(L, 4, true);
+    return 0;
+}
+static int ll_isVisible(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    lua_pushboolean(L, l && l->visible);
+    return 1;
+}
+static int ll_setParent(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l) l->parent = optStr(L, 4);
+    return 0;
+}
+static int ll_forwardLayerOrder(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    const char *refKey = optStr(L, 4);
+    if (!l || !s) return 0;
+    Layer *ref = G->findLayer(s, refKey);
+    auto findIdx = [&](Layer *x) -> int {
+        for (int i = 0; i < (int)s->layers.size(); ++i) if (s->layers[i].get() == x) return i;
+        return -1;
+    };
+    int li = findIdx(l);
+    if (li < 0) return 0;
+    auto up = std::move(s->layers[li]);
+    s->layers.erase(s->layers.begin() + li);
+    int ri = ref ? findIdx(ref) : -1;
+    if (ri < 0) {
+        s->layers.push_back(std::move(up));
+    } else {
+        s->layers.insert(s->layers.begin() + ri + 1, std::move(up));
+    }
+    return 0;
+}
+static int ll_swapLayerOrder(lua_State *L)
+{
+    LayerSet *s; Layer *l1;
+    parseSetKey(L, 2, s, l1);
+    Layer *l2 = G->findLayer(s, optStr(L, 4));
+    if (!s || !l1 || !l2) return 0;
+    for (int i = 0; i < (int)s->layers.size(); ++i) {
+        if (s->layers[i].get() == l1) {
+            for (int j = 0; j < (int)s->layers.size(); ++j) {
+                if (s->layers[j].get() == l2) {
+                    std::swap(s->layers[i], s->layers[j]);
+                    return 0;
+                }
+            }
+        }
+    }
+    return 0;
+}
+static int ll_getCursorPos(lua_State *L)
+{
+    // getCursorPos(setName, x, y, flag) -> subId+1 or 0
+    const char *setName = optStr(L, 2);
+    float x = (float)optNum(L, 3, 0);
+    float y = (float)optNum(L, 4, 0);
+    LayerSet *s = G->getSet(setName);
+    int hit = G->hitTestSet(s, x, y);
+    lua_pushinteger(L, hit + 1);
+    return 1;
+}
+static int ll_setOverlaySet(lua_State *L)
+{
+    G->overlaySet = optStr(L, 2);
+    return 0;
+}
+static int ll_setForceBG(lua_State *L)
+{
+    return 0;
+}
+static int ll_setSnap(lua_State *L)
+{
+    const char *name = optStr(L, 2);
+    bool on = optBool(L, 3, true);
+    if (on) G->snaps.insert(name);
+    else G->snaps.erase(name);
+    return 0;
+}
+static int ll_copySnap(lua_State *L)
+{
+    const char *dst = optStr(L, 2);
+    const char *src = optStr(L, 3);
+    if (G->snaps.count(src)) G->snaps.insert(dst);
+    return 0;
+}
+static int ll_rtSnap(lua_State *L)
+{
+    return 0;
+}
+static int ll_removeSnap(lua_State *L)
+{
+    G->snaps.erase(optStr(L, 2));
+    return 0;
+}
+static int ll_startTransition(lua_State *L)
+{
+    // startTransition(setName, mode, dir, durMs, rate, type, cb)
+    const char *setName = optStr(L, 2);
+    LayerSet *s = G->getSet(setName);
+    if (!s) return 0;
+    int mode = optInt(L, 3, 0);
+    int dir = optInt(L, 4, 0);
+    double dur = optNum(L, 5, 0);
+    int type = optInt(L, 7, TRANS_NORMAL);
+    Transition &t = s->trans;
+    t.active = true;
+    t.mode = mode;
+    t.dir = dir;
+    t.type = type;
+    t.erase = (type == TRANS_ERASE);
+    t.dur = std::max(0.0, dur / 1000.0);
+    t.t0 = G->now;
+    t.alpha = t.erase ? 1.f : 0.f;
+    if (t.dur <= 0.0) {
+        t.active = false;
+        t.alpha = t.erase ? 0.f : 1.f;
+    }
+    return 0;
+}
+static int ll_isTransition(lua_State *L)
+{
+    const char *setName = optStr(L, 2);
+    LayerSet *s = G->getSet(setName);
+    lua_pushboolean(L, s && s->trans.active);
+    return 1;
+}
+static int ll_isEffect(lua_State *L)
+{
+    // isEffect(setName, effectName?) -> bool
+    const char *setName = optStr(L, 2);
+    const char *key = lua_isnoneornil(L, 3) ? nullptr : optStr(L, 3);
+    LayerSet *s = G->getSet(setName);
+    bool any = false;
+    if (s) {
+        for (auto &lp : s->layers) {
+            Layer *l = lp.get();
+            for (auto &e : l->effects) {
+                if (!e.active) continue;
+                if (!key || e.name == key || l->key == key || l->key.rfind(key, 0) == 0) any = true;
+            }
+            for (auto &sub : l->subs)
+                for (auto &e : sub.effects) {
+                    if (!e.active) continue;
+                    if (!key || e.name == key || l->key == key || l->key.rfind(key, 0) == 0) any = true;
+                }
+        }
+    }
+    lua_pushboolean(L, any);
+    return 1;
+}
+static void addEffect(std::vector<Effect> &list, lua_State *L, int base)
+{
+    // args at base.. : name, type, dx, dy, dz, dw, mode, dur, delay, extra
+    Effect e;
+    e.name = optStr(L, base);
+    e.type = optInt(L, base + 1, 0);
+    e.d[0] = (float)optNum(L, base + 2, 0);
+    e.d[1] = (float)optNum(L, base + 3, 0);
+    e.d[2] = (float)optNum(L, base + 4, 0);
+    e.d[3] = (float)optNum(L, base + 5, 0);
+    e.mode = optInt(L, base + 6, 0);
+    e.dur = optNum(L, base + 7, 0) / 1000.0;   // script durations are milliseconds
+    e.delay = optNum(L, base + 8, 0) / 1000.0;
+    e.extra = optInt(L, base + 9, 0);
+    // replace same-name effect
+    for (auto &old : list) {
+        if (old.name == e.name) { old = e; return; }
+    }
+    list.push_back(e);
+}
+static int ll_setEffect(lua_State *L)
+{
+    // setEffect(setName, key, name, type, dx..dw, mode, dur, delay, extra)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l) addEffect(l->effects, L, 4);
+    return 0;
+}
+static void addSubLayerEffect(std::vector<Effect> &list, lua_State *L)
+{
+    // setSubLayerEffect(setName, key, name, subId, type, dx..dw, mode, dur, delay, extra)
+    Effect e;
+    e.name = optStr(L, 4);
+    e.type = optInt(L, 6, 0);
+    e.d[0] = (float)optNum(L, 7, 0);
+    e.d[1] = (float)optNum(L, 8, 0);
+    e.d[2] = (float)optNum(L, 9, 0);
+    e.d[3] = (float)optNum(L, 10, 0);
+    e.mode = optInt(L, 11, 0);
+    e.dur = optNum(L, 12, 0) / 1000.0;
+    e.delay = optNum(L, 13, 0) / 1000.0;
+    e.extra = optInt(L, 14, 0);
+    for (auto &old : list) {
+        if (old.name == e.name) { old = e; return; }
+    }
+    list.push_back(e);
+}
+static int ll_setSubLayerEffect(lua_State *L)
+{
+    // setSubLayerEffect(setName, key, name, subId, type, dx..dw, mode, dur, delay, extra)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    int subId = optInt(L, 5, -1);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) addSubLayerEffect(sub->effects, L);
+    return 0;
+}
+static void startEffects(std::vector<Effect> &list, const char *name)
+{
+    for (auto &e : list) {
+        if (name && name[0] && e.name != name) continue;
+        if (e.active) continue;
+        e.active = true;
+        e.started = true;
+        e.haveBase = false;
+        e.t0 = G->now;
+    }
+}
+static void cancelEffects(std::vector<Effect> &list, const char *name)
+{
+    for (auto &e : list) {
+        if (name && name[0] && e.name != name) continue;
+        e.active = false;
+        e.started = false;
+        e.haveBase = false;
+    }
+}
+static int ll_startEffect(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    const char *name = optStr(L, 4);
+    if (l) startEffects(l->effects, name);
+    return 0;
+}
+static int ll_cancelEffect(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    const char *name = optStr(L, 4);
+    if (l) cancelEffects(l->effects, name);
+    return 0;
+}
+static int ll_startSubLayerEffect(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    const char *name = optStr(L, 4);
+    int subId = optInt(L, 5, -1);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) startEffects(sub->effects, name);
+    return 0;
+}
+static int ll_cancelSubLayerEffect(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    const char *name = optStr(L, 4);
+    int subId = optInt(L, 5, -1);
+    SubLayer *sub = G->findSub(l, subId);
+    if (sub) cancelEffects(sub->effects, name);
+    return 0;
+}
+static int ll_setText(lua_State *L)
+{
+    // setText(setName, key, text, fontName, size, frame, a7, a8, color, edgeColor, scale, a12, a13)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (!l) return 0;
+    l->text = optStr(L, 4);
+    l->fontName = optStr(L, 5);
+    l->fontSize = optInt(L, 6, 32);
+    l->textFrame = optInt(L, 7, 0);
+    // script signature: (setName, key, text, fontName, size, frame, a7, a8, color, edgeColor, scale, a12, a13)
+    auto getColor = [&](int idx, uint32_t def, float out[4]) -> uint32_t {
+        if (lua_isnoneornil(L, idx)) { out[0] = out[1] = out[2] = out[3] = 1.f; return def; }
+        if (lua_istable(L, idx)) {
+            // possibly color table {normal=.., normalEdge=..} or {r,g,b,a}
+            lua_getfield(L, idx, "normal");
+            if (lua_isnumber(L, -1)) { uint32_t c = (uint32_t)lua_tointeger(L, -1); lua_pop(L, 1); return c; }
+            lua_pop(L, 1);
+            lua_rawgeti(L, idx, 1);
+            if (lua_isnumber(L, -1)) {
+                out[0] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_rawgeti(L, idx, 2); out[1] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_rawgeti(L, idx, 3); out[2] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+                lua_rawgeti(L, idx, 4); out[3] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+            } else lua_pop(L, 1);
+            return def;
+        }
+        double v = lua_tonumber(L, idx);
+        if (v > 1.5) return (uint32_t)(long long)v;
+        out[0] = out[1] = out[2] = (float)v;
+        out[3] = 1.f;
+        return def;
+    };
+    uint32_t c1 = getColor(9, 0xFFFFFFFF, l->textColor);
+    if (lua_isnumber(L, 9) && lua_tointeger(L, 9) > 1) {
+        uint32_t c = (uint32_t)lua_tointeger(L, 9);
+        l->textColor[0] = ((c >> 16) & 0xFF) / 255.f;
+        l->textColor[1] = ((c >> 8) & 0xFF) / 255.f;
+        l->textColor[2] = (c & 0xFF) / 255.f;
+        l->textColor[3] = ((c >> 24) & 0xFF) / 255.f;
+    }
+    l->textHasColor = lua_isnumber(L, 9) || lua_istable(L, 9);
+    l->textARGB = c1;
+    if (lua_isnumber(L, 10)) {
+        long long v = lua_tointeger(L, 10);
+        if (v > 1) {
+            l->edgeARGB = (uint32_t)v;
+            l->textEdge[0] = ((l->edgeARGB >> 16) & 0xFF) / 255.f;
+            l->textEdge[1] = ((l->edgeARGB >> 8) & 0xFF) / 255.f;
+            l->textEdge[2] = (l->edgeARGB & 0xFF) / 255.f;
+            l->textEdge[3] = ((l->edgeARGB >> 24) & 0xFF) / 255.f;
+        } else {
+            l->edgeARGB = 0xFF000000;
+        }
+    }
+    double sc = optNum(L, 11, 1.0);
+    if (sc > 0) l->textScale = (float)sc;
+    return 0;
+}
+static int ll_clearText(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l) l->text.clear();
+    return 0;
+}
+static int ll_updateTextColor(lua_State *L)
+{
+    return 0;
+}
+static int ll_noop(lua_State *L)
+{
+    return 0;
+}
+static int ll_getScreenAspect(lua_State *L)
+{
+    lua_pushnumber(L, 16);
+    lua_pushnumber(L, 9);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    return 4;
+}
+static int ll_noopTrue(lua_State *L)
+{
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_noopBool(lua_State *L)
+{
+    return 0;
+}
+static int ll_noop0(lua_State *L)
+{
+    lua_pushnumber(L, 0);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// rendering helpers
+// ---------------------------------------------------------------------------
+TTF_Font *LuaUIImpl::getFont(int px)
+{
+    if (px < 6) px = 6;
+    auto it = fonts.find(px);
+    if (it != fonts.end()) return it->second;
+    TTF_Font *f = TTF_OpenFont(fontPath.c_str(), px);
+    fonts[px] = f;
+    return f;
+}
+
+SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32_t argb, int wrapW)
+{
+    // strip AdvHD markup tokens like %XS64, %XE, %LC, \n handled as newline
+    std::string text;
+    int curSize = px;
+    std::vector<std::pair<int, std::string>> lines; // not supporting per-span size; flatten
+    std::string clean;
+    for (size_t i = 0; i < raw.size();) {
+        if (raw[i] == '%' && i + 1 < raw.size()) {
+            char c = raw[i + 1];
+            if (c == 'X' && i + 2 < raw.size()) {
+                char t = raw[i + 2];
+                if (t == 'S') {
+                    size_t j = i + 3;
+                    while (j < raw.size() && raw[j] >= '0' && raw[j] <= '9') ++j;
+                    i = j;
+                    continue;
+                } else if (t == 'E' || t == 'C' || t == 'L' || t == 'R' || t == 'G' || t == 'K') {
+                    // two letter token %XE etc.
+                    i += 3;
+                    if (t == 'L' || t == 'R' || t == 'C') {
+                        // alignment token followed by one char? just skip token
+                        if (i < raw.size() && raw[i] != '%' && raw[i] != '\n' && !(raw[i] >= '0' && raw[i] <= '9')) {
+                            // likely alignment marker char like 'L','R','C'
+                        }
+                    }
+                    continue;
+                }
+            }
+            if (c == 'C' || c == 'L' || c == 'R') { i += 2; continue; }
+        }
+        clean.push_back(raw[i++]);
+    }
+    if (clean.empty()) return nullptr;
+    TTF_Font *f = getFont(curSize);
+    if (!f) return nullptr;
+    SDL_Color col;
+    col.r = (argb >> 16) & 0xFF;
+    col.g = (argb >> 8) & 0xFF;
+    col.b = argb & 0xFF;
+    col.a = (argb >> 24) & 0xFF;
+    if (col.a == 0) col.a = 255;
+    if (wrapW < 32) wrapW = 1800;
+    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+    if (!surf) return nullptr;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
+    SDL_FreeSurface(surf);
+    if (t) {
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+#endif
+    }
+    return t;
+}
+
+void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, float scy)
+{
+    if (l->isLog) {
+        // join engine backlog lines (skipping leading blank line)
+        std::string all;
+        for (size_t i = 0; i < logLines.size(); ++i) {
+            if (i) all += "\n\n";
+            all += logLines[i];
+        }
+        l->text = all;
+    }
+    if (l->text.empty()) return;
+    uint32_t argb = l->textARGB;
+    if (!l->textHasColor) {
+        // look up font info
+        auto it = fontInfo.find(""); // not used
+        (void)it;
+    }
+    int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+    std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + l->fontName + "|" + std::to_string(wrapW);
+    SDL_Texture *t = nullptr;
+    auto it = textTex.find(key);
+    if (it != textTex.end()) t = it->second;
+    if (!t) {
+        t = renderTextTexture(l->text, l->fontSize > 0 ? l->fontSize : 32, argb, wrapW);
+        if (t) textTex[key] = t;
+        else return;
+    }
+    int tw = 0, th = 0;
+    SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
+    SDL_Rect dst;
+    dst.x = (int)ox;
+    dst.y = (int)oy;
+    dst.w = (int)(tw * l->textScale * scx);
+    dst.h = (int)(th * l->textScale * scy);
+    Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
+    // soft drop shadow for readability
+    SDL_Rect sh{dst.x + 2, dst.y + 2, dst.w, dst.h};
+    SDL_SetTextureColorMod(t, 0, 0, 0);
+    SDL_SetTextureAlphaMod(t, (Uint8)(a * 0.75f));
+    SDL_RenderCopy(ren, t, nullptr, &sh);
+    SDL_SetTextureColorMod(t, 255, 255, 255);
+    SDL_SetTextureAlphaMod(t, a);
+    SDL_RenderCopy(ren, t, nullptr, &dst);
+}
+
+void LuaUIImpl::drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy, float alpha, float scx, float scy)
+{
+    if (!sub.visible) return;
+    if (sub.hitTest) return; // hit-only placeholder layers are never drawn
+    float sa = sub.color.a * alpha;
+    if (sa <= 0.003f) return;
+    SDL_Texture *tex = nullptr;
+    int tw = 0, th = 0;
+    if (sub.pna && l->pna) {
+        tex = getPnaTexture(l->pnaFile, sub.id);
+        if (!tex && l->pna) {
+            // try find record by pointer if multiple PNA layers share ids? unique ids so ok
+        }
+    } else if (!sub.absPath.empty()) {
+        tex = getFileTexture(sub.absPath);
+    } else if (!sub.pngFile.empty()) {
+        tex = getStdTexture(sub.pngFile + "#" + std::to_string(sub.id), &sub.pngBytes, sub.pngFile);
+    }
+    if (!tex) return;
+    SDL_QueryTexture(tex, nullptr, nullptr, &tw, &th);
+    float baseX = ox + sub.x * scx;
+    float baseY = oy + sub.y * scy;
+    float dispW = (sub.w > 0 ? sub.w : (float)tw) * sub.sx * scx;
+    float dispH = (sub.h > 0 ? sub.h : (float)th) * sub.sy * scy;
+    SDL_Rect src;
+    SDL_Rect dst;
+    if (sub.hasRect && sub.rect[2] > 0.5f && sub.rect[3] > 0.5f) {
+        float scaleSrcX = tw > 0 ? (float)tw / std::max(1.f, sub.w) : 1.f;
+        float scaleSrcY = th > 0 ? (float)th / std::max(1.f, sub.h) : 1.f;
+        src.x = (int)(sub.rect[0] * scaleSrcX);
+        src.y = (int)(sub.rect[1] * scaleSrcY);
+        src.w = (int)(sub.rect[2] * scaleSrcX);
+        src.h = (int)(sub.rect[3] * scaleSrcY);
+        if (src.x < 0) src.x = 0;
+        if (src.y < 0) src.y = 0;
+        if (src.x + src.w > tw) src.w = tw - src.x;
+        if (src.y + src.h > th) src.h = th - src.y;
+        if (src.w <= 0 || src.h <= 0) return;
+        dst.x = (int)(baseX + sub.rect[0] * sub.sx * scx);
+        dst.y = (int)(baseY + sub.rect[1] * sub.sy * scy);
+        dst.w = (int)(sub.rect[2] * sub.sx * scx);
+        dst.h = (int)(sub.rect[3] * sub.sy * scy);
+    } else {
+        dst.x = (int)baseX;
+        dst.y = (int)baseY;
+        dst.w = (int)dispW;
+        dst.h = (int)dispH;
+    }
+    float op = (sub.pna ? (float)sub.pna->opacity : 1.f);
+    Uint8 cr = (Uint8)std::max(0.f, std::min(255.f, sub.color.r * l->color.r * 255.f));
+    Uint8 cg = (Uint8)std::max(0.f, std::min(255.f, sub.color.g * l->color.g * 255.f));
+    Uint8 cb = (Uint8)std::max(0.f, std::min(255.f, sub.color.b * l->color.b * 255.f));
+    Uint8 ca = (Uint8)std::max(0.f, std::min(255.f, sa * op * 255.f));
+    SDL_SetTextureColorMod(tex, cr, cg, cb);
+    SDL_SetTextureAlphaMod(tex, ca);
+    SDL_RenderCopy(ren, tex, (sub.hasRect && sub.rect[2] > 0.5f) ? &src : nullptr, &dst);
+}
+
+void LuaUIImpl::renderLayer(LayerSet *s, Layer *l)
+{
+    if (!l->visible) return;
+    float ox, oy, alpha, scx, scy;
+    bool vis;
+    worldOrigin(s, l, ox, oy, vis, alpha, scx, scy);
+    if (!vis || alpha <= 0.003f) return;
+    if (l->isText) {
+        drawText(l, ox, oy, alpha, scx, scy);
+        return;
+    }
+    // PNA record order is front-to-back: draw from the last record upwards
+    for (int i = (int)l->subs.size() - 1; i >= 0; --i) drawSub(s, l, l->subs[i], ox, oy, alpha, scx, scy);
+}
+
+void LuaUIImpl::renderLayerSet(LayerSet *s)
+{
+    float setAlpha = 1.f;
+    if (s->trans.active || s->trans.dur >= 0) {
+        if (s->trans.active) {
+            float t = (float)std::max(0.f, std::min(1.f, (float)((now - s->trans.t0) / std::max(0.0001, s->trans.dur))));
+            setAlpha = s->trans.erase ? (1.f - t) : t;
+        }
+    }
+    if (setAlpha <= 0.003f) return;
+    auto drawOne = [&](Layer *l) {
+        if (setAlpha >= 0.999f) {
+            renderLayer(s, l);
+        } else {
+            float saved = l->color.a;
+            if (l->parent.empty()) l->color.a = saved * setAlpha;
+            renderLayer(s, l);
+            if (l->parent.empty()) l->color.a = saved;
+        }
+    };
+    for (auto &lp : s->layers)
+        if (!lp->isThumbnail) drawOne(lp.get());
+    // Save thumbnails must stay above the slot card frame PNA loaded after them.
+    for (auto &lp : s->layers)
+        if (lp->isThumbnail) drawOne(lp.get());
+}
+
+static bool effectProgress(const Effect &e, double now, float &t)
+{
+    double el = now - e.t0 - e.delay;
+    if (el < 0.0) { t = 0.f; return false; }
+    if (e.dur <= 0.0) { t = 1.f; return true; } // zero duration = immediate
+    double tt = el / e.dur;
+    if (tt >= 1.0) { t = 1.f; return true; }
+    float f = (float)tt;
+    if (e.mode == 2) f = f * f * (3 - 2 * f); // smoothstep
+    t = f;
+    return false;
+}
+
+void LuaUIImpl::applyEffect(Effect &e, float *vals, int nvals, bool toLayer, Layer *l, SubLayer *sub)
+{
+    float t = 1.f;
+    effectProgress(e, now, t);
+    for (int i = 0; i < nvals && i < 4; ++i) vals[i] = e.base[i] + e.d[i] * t;
+    (void)toLayer; (void)l; (void)sub;
+}
+
+void LuaUIImpl::tickEffects(double dt)
+{
+    (void)dt;
+    auto tickList = [&](std::vector<Effect> &list, float *vals, int nvals) {
+        for (auto &e : list) {
+            if (!e.active) continue;
+            if (!e.haveBase) {
+                // capture current values into base
+                for (int i = 0; i < nvals && i < 4; ++i) e.base[i] = vals[i];
+                e.haveBase = true;
+            }
+            float t = 0.f; bool done = effectProgress(e, now, t);
+            for (int i = 0; i < nvals && i < 4; ++i) vals[i] = e.base[i] + e.d[i] * t;
+            if (done) {
+                e.active = false;
+                e.haveBase = false;
+            }
+        }
+    };
+    for (auto &sp : sets) {
+        for (auto &lp : sp->layers) {
+            Layer *l = lp.get();
+            // layer effects map onto POS / COLOR / SCALE
+            for (auto &e : l->effects) {
+                if (!e.active) continue;
+                if (e.type == EFFECT_POS) {
+                    float v[4] = {l->x, l->y, 0, 0};
+                    if (!e.haveBase) { for (int i = 0; i < 4; ++i) e.base[i] = v[i]; e.haveBase = true; }
+                    float t = 0.f; bool done = effectProgress(e, now, t);
+                    l->x = e.base[0] + e.d[0] * t;
+                    l->y = e.base[1] + e.d[1] * t;
+                    if (done) { e.active = false; e.haveBase = false; }
+                } else if (e.type == EFFECT_COLOR) {
+                    float v[4] = {l->color.r, l->color.g, l->color.b, l->color.a};
+                    if (!e.haveBase) { for (int i = 0; i < 4; ++i) e.base[i] = v[i]; e.haveBase = true; }
+                    float t = 0.f; bool done = effectProgress(e, now, t);
+                    l->color.r = std::max(0.f, std::min(1.f, e.base[0] + e.d[0] * t));
+                    l->color.g = std::max(0.f, std::min(1.f, e.base[1] + e.d[1] * t));
+                    l->color.b = std::max(0.f, std::min(1.f, e.base[2] + e.d[2] * t));
+                    l->color.a = std::max(0.f, std::min(1.f, e.base[3] + e.d[3] * t));
+                    if (done) { e.active = false; e.haveBase = false; }
+                } else if (e.type == EFFECT_SCALE) {
+                    if (!e.haveBase) { e.base[0] = l->sx; e.base[1] = l->sy; e.haveBase = true; }
+                    float t = 0.f; bool done = effectProgress(e, now, t);
+                    l->sx = e.base[0] + e.d[0] * t;
+                    l->sy = e.base[1] + e.d[1] * t;
+                    if (done) { e.active = false; e.haveBase = false; }
+                }
+            }
+            for (auto &sub : l->subs) {
+                for (auto &e : sub.effects) {
+                    if (!e.active) continue;
+                    if (e.type == EFFECT_POS) {
+                        if (!e.haveBase) { e.base[0] = sub.x; e.base[1] = sub.y; e.haveBase = true; }
+                        float t = 0.f; bool done = effectProgress(e, now, t);
+                        sub.x = e.base[0] + e.d[0] * t;
+                        sub.y = e.base[1] + e.d[1] * t;
+                        if (done) { e.active = false; e.haveBase = false; }
+                    } else if (e.type == EFFECT_COLOR) {
+                        if (!e.haveBase) { e.base[0] = sub.color.r; e.base[1] = sub.color.g; e.base[2] = sub.color.b; e.base[3] = sub.color.a; e.haveBase = true; }
+                        float t = 0.f; bool done = effectProgress(e, now, t);
+                        sub.color.r = std::max(0.f, std::min(1.f, e.base[0] + e.d[0] * t));
+                        sub.color.g = std::max(0.f, std::min(1.f, e.base[1] + e.d[1] * t));
+                        sub.color.b = std::max(0.f, std::min(1.f, e.base[2] + e.d[2] * t));
+                        sub.color.a = std::max(0.f, std::min(1.f, e.base[3] + e.d[3] * t));
+                        if (done) { e.active = false; e.haveBase = false; }
+                    } else if (e.type == EFFECT_SCALE) {
+                        if (!e.haveBase) { e.base[0] = sub.sx; e.base[1] = sub.sy; e.haveBase = true; }
+                        float t = 0.f; bool done = effectProgress(e, now, t);
+                        sub.sx = e.base[0] + e.d[0] * t;
+                        sub.sy = e.base[1] + e.d[1] * t;
+                        if (done) { e.active = false; e.haveBase = false; }
+                    } else if (e.type == EFFECT_ROTATE) {
+                        if (!e.haveBase) { e.base[0] = sub.rot; e.haveBase = true; }
+                        float t = 0.f; bool done = effectProgress(e, now, t);
+                        sub.rot = e.base[0] + e.d[0] * t;
+                        if (done) { e.active = false; e.haveBase = false; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void LuaUIImpl::tickTransitions(double dt)
+{
+    (void)dt;
+    for (auto &sp : sets) {
+        Transition &t = sp->trans;
+        if (!t.active) continue;
+        if (now - t.t0 >= t.dur) {
+            t.active = false;
+            t.alpha = t.erase ? 0.f : 1.f;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// helper classes: AutoCursor / MeasureTime / Sounds / Registry / FontInfo ...
+// ---------------------------------------------------------------------------
+static int ac_GetCursorPos(lua_State *L)
+{
+    lua_pushnumber(L, G->mouseX);
+    lua_pushnumber(L, G->mouseY);
+    return 2;
+}
+static int ac_SetCursor(lua_State *L) { return 0; }
+static int ac_AutoCursor(lua_State *L) { return 0; }
+static int ac_new(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaAutoCursorMeta");
+    return 1;
+}
+static int ac_delete(lua_State *L) { return 0; }
+
+static int mt_new(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaMeasureTimeMeta");
+    lua_pushnumber(L, G->now);
+    lua_setfield(L, -2, "t0");
+    return 1;
+}
+static int mt_diff(lua_State *L)
+{
+    lua_getfield(L, 1, "t0");
+    double t0 = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    lua_pushnumber(L, G->now - t0);
+    return 1;
+}
+static int mt_delete(lua_State *L) { return 0; }
+
+// Registry --------------------------------------------------------------
+static int reg_new(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaRegistryMeta");
+    if (!lua_isnoneornil(L, 1)) {
+        const char *f = lua_tostring(L, 1);
+        lua_pushstring(L, f ? f : "");
+        lua_setfield(L, -2, "file");
+    }
+    return 1;
+}
+static int reg_GetDWORD(lua_State *L)
+{
+    const char *k = optStr(L, 2);
+    auto it = G->registry.find(k);
+    lua_pushinteger(L, it == G->registry.end() ? 0 : it->second);
+    return 1;
+}
+static int reg_IsKeyDWORD(lua_State *L)
+{
+    const char *k = optStr(L, 2);
+    lua_pushboolean(L, G->registry.find(k) != G->registry.end());
+    return 1;
+}
+static int reg_SetDWORD(lua_State *L)
+{
+    const char *k = optStr(L, 2);
+    int v = optInt(L, 3, 0);
+    if (!k) k = "";
+    auto it = G->registry.find(k);
+    if (it == G->registry.end() || it->second != v) {
+        G->registry[k] = v;
+        G->registryDirty = true;
+    }
+    return 0;
+}
+static int reg_delete(lua_State *L) { return 0; }
+
+// Sounds ----------------------------------------------------------------
+static int snd_new(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaSoundsMeta");
+    return 1;
+}
+static std::string soundBaseName(const std::string &file)
+{
+    std::string s = file;
+    // strip trailing "|xx" lines? just basename
+    size_t slash = s.find_last_of("\\/");
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+    return s;
+}
+static int snd_SndPlay(lua_State *L)
+{
+    // SndPlay(slot, arcFileName, fileName, vol, mute)
+    const char *slot = optStr(L, 2);
+    const char *arc = optStr(L, 3);
+    const char *name = optStr(L, 4);
+    int vol = optInt(L, 5, 80);
+    bool mute = optBool(L, 6, false);
+    if (G->cb.onSoundPlay && !mute) {
+        G->cb.onSoundPlay("se", slot, arc, soundBaseName(name[0] ? name : arc), vol, false);
+    }
+    return 0;
+}
+static int snd_SndStop(lua_State *L)
+{
+    const char *slot = optStr(L, 2);
+    if (G->cb.onSoundStop) G->cb.onSoundStop("se", slot);
+    return 0;
+}
+static int snd_BgmPlay(lua_State *L)
+{
+    // BgmPlay(slot, arcFileName, fileName, vol, mute)
+    const char *slot = optStr(L, 2);
+    const char *arc = optStr(L, 3);
+    const char *name = optStr(L, 4);
+    int vol = optInt(L, 5, 80);
+    bool mute = optBool(L, 6, false);
+    if (G->cb.onSoundPlay && !mute) {
+        G->cb.onSoundPlay("bgm", slot, arc, soundBaseName(name[0] ? name : arc), vol, true);
+    }
+    return 0;
+}
+static int snd_BgmStop(lua_State *L)
+{
+    const char *slot = optStr(L, 2);
+    if (G->cb.onSoundStop) G->cb.onSoundStop("bgm", slot);
+    return 0;
+}
+static int snd_delete(lua_State *L) { return 0; }
+static int snd_IsPlaying(lua_State *L)
+{
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+// CLegacyFontInfo -------------------------------------------------------
+static int fi_create(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaFontInfoMeta");
+    return 1;
+}
+static int fi_add(lua_State *L)
+{
+    // add(setName, key, fontName, size, frame, ?, color, edge, a, b)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    const char *name = optStr(L, 4);
+    int size = optInt(L, 5, 32);
+    int frame = optInt(L, 6, 0);
+    FontInfo fi;
+    fi.name = name;
+    fi.size = size;
+    fi.frame = frame;
+    uint32_t col = 0xFFFFFFFF, edge = 0xFF000000;
+    if (lua_isnumber(L, 8) && lua_tointeger(L, 8) > 1) col = (uint32_t)lua_tointeger(L, 8);
+    if (lua_isnumber(L, 9) && lua_tointeger(L, 9) > 1) edge = (uint32_t)lua_tointeger(L, 9);
+    fi.color = col;
+    fi.edge = edge;
+    fi.a = (float)optNum(L, 10, 1.0);
+    fi.b = (float)optNum(L, 11, 1.0);
+    G->fontInfo[std::string(setName) + "/" + key] = fi;
+    // also apply to existing text layer
+    LayerSet *s = G->getSet(setName);
+    Layer *l = G->findLayer(s, key);
+    if (l) {
+        if (l->fontName.empty()) l->fontName = fi.name;
+        if (l->fontSize <= 0) l->fontSize = fi.size;
+    }
+    return 0;
+}
+static int fi_remove(lua_State *L)
+{
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    G->fontInfo.erase(std::string(setName) + "/" + key);
+    return 0;
+}
+static int fi_changeColor(lua_State *L)
+{
+    // changeColor(setName, key, color, edgeColor)
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->getSet(setName);
+    Layer *l = G->findLayer(s, key);
+    if (l) {
+        if (lua_isnumber(L, 4)) {
+            uint32_t c = (uint32_t)lua_tointeger(L, 4);
+            l->textARGB = c;
+            l->textHasColor = true;
+            l->textColor[0] = ((c >> 16) & 0xFF) / 255.f;
+            l->textColor[1] = ((c >> 8) & 0xFF) / 255.f;
+            l->textColor[2] = (c & 0xFF) / 255.f;
+            l->textColor[3] = ((c >> 24) & 0xFF) / 255.f;
+        }
+    }
+    auto it = G->fontInfo.find(std::string(setName) + "/" + key);
+    if (it != G->fontInfo.end() && lua_isnumber(L, 4)) it->second.color = (uint32_t)lua_tointeger(L, 4);
+    return 0;
+}
+static int fi_extention(lua_State *L) { return 0; }
+
+// lua_SplitPath ---------------------------------------------------------
+static int sp_new_local(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaSplitPathMeta");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "path");
+    return 1;
+}
+static int sp_getExt(lua_State *L)
+{
+    lua_getfield(L, 1, "path");
+    std::string p = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    size_t dot = p.find_last_of('.');
+    size_t slash = p.find_last_of("\\/");
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        lua_pushstring(L, p.substr(dot).c_str());
+    else lua_pushstring(L, "");
+    return 1;
+}
+static int sp_getFname(lua_State *L)
+{
+    lua_getfield(L, 1, "path");
+    std::string p = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    size_t slash = p.find_last_of("\\/");
+    size_t dot = p.find_last_of('.');
+    std::string base = slash == std::string::npos ? p : p.substr(slash + 1);
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        size_t rel = dot - (slash == std::string::npos ? 0 : slash + 1);
+        base = base.substr(0, rel);
+    }
+    lua_pushstring(L, base.c_str());
+    return 1;
+}
+static int sp_getDir(lua_State *L)
+{
+    lua_getfield(L, 1, "path");
+    std::string p = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    size_t slash = p.find_last_of("\\/");
+    lua_pushstring(L, (slash == std::string::npos ? std::string() : p.substr(0, slash + 1)).c_str());
+    return 1;
+}
+static int sp_getDrive(lua_State *L)
+{
+    lua_getfield(L, 1, "path");
+    std::string p = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    if (p.size() >= 2 && p[1] == ':') lua_pushstring(L, p.substr(0, 2).c_str());
+    else lua_pushstring(L, "");
+    return 1;
+}
+
+// lua_formatFloat
+static int ff_call(lua_State *L)
+{
+    double v = optNum(L, 1, 0);
+    int n = optInt(L, 2, 2);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.*f", n, v);
+    lua_pushstring(L, buf);
+    return 1;
+}
+
+// lua_LogScreeInfo / lua_DataSort placeholders
+static int generic_new(lua_State *L)
+{
+    const char *meta = lua_tostring(L, lua_upvalueindex(1));
+    lua_newtable(L);
+    luaL_setmetatable(L, meta ? meta : "LuaNoopMeta");
+    return 1;
+}
+static int noop_ret0(lua_State *L) { lua_pushnumber(L, 0); return 1; }
+static int noop_retnil(lua_State *L) { return 0; }
+static int noop_retfalse(lua_State *L) { lua_pushboolean(L, 0); return 1; }
+
+// ---------------------------------------------------------------------------
+// cfunc implementations
+// ---------------------------------------------------------------------------
+static int cf_GetFlag(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    if (G->cb.onGetFlag) { lua_pushboolean(L, G->cb.onGetFlag(id)); return 1; }
+    auto it = G->flags.find(id);
+    lua_pushboolean(L, it != G->flags.end() && it->second);
+    return 1;
+}
+static int cf_SetFlag(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    bool v = lua_isnone(L, 2) ? true : lua_toboolean(L, 2);
+    G->flags[id] = v;
+    if (G->cb.onSetFlag) G->cb.onSetFlag(id, v);
+    return 0;
+}
+static int cf_GetVariable(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    if (G->cb.onGetVariable) { lua_pushnumber(L, G->cb.onGetVariable(id)); return 1; }
+    auto it = G->vars.find(id);
+    lua_pushnumber(L, it == G->vars.end() ? 0.0 : it->second);
+    return 1;
+}
+static int cf_SetVariable(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    double v = optNum(L, 2, 0);
+    G->vars[id] = v;
+    if (G->cb.onSetVariable) G->cb.onSetVariable(id, v);
+    return 0;
+}
+static int cf_GetString(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    auto it = G->strs.find(id);
+    lua_pushstring(L, it == G->strs.end() ? "" : it->second.c_str());
+    return 1;
+}
+static int cf_SetString(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    G->strs[id] = optStr(L, 2);
+    return 0;
+}
+static bool defaultState(int id)
+{
+    switch (id) {
+    case ST_ENABLELOAD: case ST_ENABLEQLOAD: case ST_ENABLESELECTLOAD:
+    case ST_ENABLELOG: case ST_ENABLESKIP: case ST_ENABLEVOICEREPEAT:
+        return true;
+    default: return false;
+    }
+}
+static int cf_GetGameState(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    auto it = G->state.find(id);
+    bool v = it == G->state.end() ? defaultState(id) : it->second;
+    lua_pushboolean(L, v);
+    return 1;
+}
+static int cf_SetGameState(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    bool cur = defaultState(id);
+    auto it = G->state.find(id);
+    if (it != G->state.end()) cur = it->second;
+    if (lua_isnoneornil(L, 2)) cur = !cur;
+    else cur = lua_toboolean(L, 2);
+    G->state[id] = cur;
+    return 0;
+}
+static int cf_GetGameSpeed(lua_State *L)
+{
+    lua_pushnumber(L, 1.0);
+    return 1;
+}
+static int cf_Request(lua_State *L)
+{
+    int code = optInt(L, 1, 0);
+    int arg = optInt(L, 2, 0);
+    if (G->logOn) G->log("Request(%d, %d)", code, arg);
+    if (code == REQ_GAME_PAUSED) G->paused = true;
+    else if (code == REQ_GAME_UNPAUSED) {
+        G->paused = false;
+        if (G->cb.onRequestTitleResume) G->cb.onRequestTitleResume();
+    }
+    if (G->cb.onRequest) G->cb.onRequest(code, arg);
+    return 0;
+}
+static int cf_RequestInterrupt(lua_State *L) { return 0; }
+static int cf_RequestPreview(lua_State *L) { return 0; }
+static int cf_RequestShell(lua_State *L)
+{
+    const char *url = optStr(L, 1);
+    if (G->cb.onOpenUrl && url[0]) G->cb.onOpenUrl(url);
+    return 0;
+}
+static int cf_RequestVolumeUpdate(lua_State *L) { return 0; }
+static int cf_SelectItem(lua_State *L) { return 0; }
+static int cf_SetLoadProc(lua_State *L) { return 0; }
+static int cf_SetSaveComment(lua_State *L) { return 0; }
+static int cf_PostMouseMove(lua_State *L) { return 0; }
+static int cf_getCurrentInput(lua_State *L)
+{
+    lua_pushinteger(L, G->currentInput);
+    return 1;
+}
+
+static int saveModeToSlot(int mode, int idx)
+{
+    // mode: 1 = quick (1..5), 2 = auto (1..5), 4 = normal (1..100)
+    if (idx < 1) return -1;
+    if (mode == 1) return idx <= kQuickSlotCount ? kQuickSlotBase + (idx - 1) : -1;
+    if (mode == 2) return idx <= kAutoSlotCount ? kAutoSlotBase + (idx - 1) : -1;
+    if (mode == 4) return idx <= kNormalSlotCount ? idx - 1 : -1;
+    return -1;
+}
+static bool saveSlotExists(int slot)
+{
+    if (slot < 0) return false;
+    if (G->cb.onSaveQuery) {
+        std::string d, t; bool r = false;
+        if (G->cb.onSaveQuery(slot, d, t, r)) return true;
+    }
+    return fileExists(slotSavePath(G->dataDir, slot));
+}
+static int cf_SavePath(lua_State *L)
+{
+    int slot = saveModeToSlot(optInt(L, 1, 0), optInt(L, 2, 0));
+    lua_pushstring(L, slot >= 0 ? slotSavePath(G->dataDir, slot).c_str() : "");
+    return 1;
+}
+static int cf_ThumbnailPath(lua_State *L)
+{
+    int slot = saveModeToSlot(optInt(L, 1, 0), optInt(L, 2, 0));
+    lua_pushstring(L, slot >= 0 ? slotShotPath(G->dataDir, slot).c_str() : "");
+    return 1;
+}
+static int cf_IsData(lua_State *L)
+{
+    int slot = saveModeToSlot(optInt(L, 1, 0), optInt(L, 2, 0));
+    lua_pushboolean(L, saveSlotExists(slot));
+    return 1;
+}
+static int cf_IsResume(lua_State *L)
+{
+    lua_pushboolean(L, fileExists(resumeSavePath(G->dataDir)));
+    return 1;
+}
+static int cf_GetEnabled(lua_State *L)
+{
+    int slot = saveModeToSlot(optInt(L, 1, 0), optInt(L, 2, 0));
+    lua_pushboolean(L, slot >= 0 && saveSlotExists(slot));
+    return 1;
+}
+static int cf_GetSaveDataDate(lua_State *L)
+{
+    int slot = saveModeToSlot(optInt(L, 1, 0), optInt(L, 2, 0));
+    std::string d, t; bool r = false;
+    if (slot >= 0 && G->cb.onSaveQuery) G->cb.onSaveQuery(slot, d, t, r);
+    if (d.empty() && slot >= 0) {
+        SaveSlotMeta m = readSlotMeta(G->dataDir, slot);
+        if (m.exists) d = formatSlotTime(m.mtime);
+    }
+    lua_pushstring(L, d.c_str());
+    return 1;
+}
+static int cf_GetSaveDataText(lua_State *L)
+{
+    int slot = saveModeToSlot(optInt(L, 1, 0), optInt(L, 2, 0));
+    std::string d, t; bool r = false;
+    if (slot >= 0 && G->cb.onSaveQuery) G->cb.onSaveQuery(slot, d, t, r);
+    if (t.empty() && slot >= 0) {
+        SaveSlotMeta m = readSlotMeta(G->dataDir, slot);
+        t = m.summary;
+    }
+    lua_pushstring(L, t.c_str());
+    return 1;
+}
+static int cf_FindNewData(lua_State *L)
+{
+    int mode = optInt(L, 1, 4);
+    int prevMode = optInt(L, 2, 0);
+    int prevIdx = optInt(L, 3, 0);
+    int limit = mode == 4 ? kNormalSlotCount : (mode == 2 ? kAutoSlotCount : kQuickSlotCount);
+    int start = (prevMode == mode && prevIdx > 0 && prevIdx <= limit) ? prevIdx - 1 : limit;
+    // newest = highest existing index not after the previous cursor
+    for (int i = start; i >= 1; --i) {
+        int slot = saveModeToSlot(mode, i);
+        if (slot >= 0 && saveSlotExists(slot)) {
+            // Return value convention expected by the script:
+            //   0 = normal data, 1 = quick data, 2 = auto data
+            lua_pushinteger(L, mode == 4 ? 0 : mode);
+            lua_pushinteger(L, i);
+            return 2;
+        }
+    }
+    // No data: return index 1 (not 0) so the script's page calculation
+    // floor((idx - 1) / 10) + 1 yields page 1 instead of page 0.
+    lua_pushinteger(L, 0);
+    lua_pushinteger(L, 1);
+    return 2;
+}
+
+// ---------------------------------------------------------------------------
+// global helper functions
+// ---------------------------------------------------------------------------
+static int gf_getLangPatchFlag(lua_State *L) { lua_pushinteger(L, 0); return 1; }
+static int gf_getGraphicsType(lua_State *L)
+{
+    const char *name = optStr(L, 1);
+    lua_pushinteger(L, endsWithCI(name, ".pna") ? LAYER_PNA : LAYER_STD);
+    return 1;
+}
+static int gf_getSoundVolume(lua_State *L)
+{
+    // returns (volume 0..100, mute)
+    const char *key = optStr(L, 1);
+    int v = 80;
+    std::string k = lowerAscii(key);
+    if (k == "bgm") v = 40;
+    auto it = G->registry.find(std::string(key) + "Volume");
+    if (it != G->registry.end()) v = it->second / 10;
+    bool mute = false;
+    auto itm = G->registry.find(std::string(key) + "Mute");
+    if (itm != G->registry.end()) mute = itm->second != 0;
+    lua_pushinteger(L, v);
+    lua_pushboolean(L, mute);
+    return 2;
+}
+static int gf_getLocalSelectText(lua_State *L)
+{
+    int n = optInt(L, 1, 1);
+    if (G->cb.onSelectText) {
+        std::string s = G->cb.onSelectText(n);
+        if (!s.empty()) { lua_pushstring(L, s.c_str()); return 1; }
+    }
+    lua_pushfstring(L, "SELECT%d", n);
+    return 1;
+}
+static int gf_getLocalSelectKey(lua_State *L)
+{
+    int n = optInt(L, 1, 1);
+    lua_pushfstring(L, "SEL%d", n);
+    return 1;
+}
+static int gf_getSystemvoiceNo(lua_State *L)
+{
+    lua_pushinteger(L, optInt(L, 1, 0));
+    return 1;
+}
+static int gf_playSystemVoice(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    if (G->cb.onSoundPlay) {
+        // system voices are played from SysVoice.arc; let the host resolve
+        char name[64];
+        snprintf(name, sizeof(name), "systemvoice%02d", id);
+        G->cb.onSoundPlay("se", "systemVoice", "SysVoice.arc", name, 80, false);
+    }
+    return 0;
+}
+static int gf_playSystemVoiceNo(lua_State *L) { return 0; }
+static int gf_getEffectRate(lua_State *L)
+{
+    auto it = G->registry.find("effectSpeed");
+    if (it != G->registry.end()) {
+        // 0 = normal
+        double r = 1.0 - it->second * 0.1;
+        if (r < 0.2) r = 0.2;
+        lua_pushnumber(L, r);
+        return 1;
+    }
+    lua_pushnumber(L, 1.0);
+    return 1;
+}
+static int gf_ArcGraphicOpenTest(lua_State *L)
+{
+    const char *name = optStr(L, 1);
+    bool ok = G->res->exists(name, ResKind::Graphic);
+    lua_pushboolean(L, ok);
+    return 1;
+}
+static int gf_OpenFileTest(lua_State *L)
+{
+    const char *name = optStr(L, 1);
+    bool ok = G->res->exists(name, ResKind::Any) || fileExists(G->gameDir + "/" + name);
+    lua_pushboolean(L, ok);
+    return 1;
+}
+static int gf_openConfig(lua_State *L) { return 0; }
+static int gf_openConfirm(lua_State *L) { return 0; }
+
+// fallback used for unknown cfunc entries
+static int cf_unknown_noop(lua_State *L) { return 0; }
+
+
+// ---------------------------------------------------------------------------
+// LuaUIImpl declaration used by LuaUI methods (must be in same namespace-less scope)
+// ---------------------------------------------------------------------------
+// (LuaUIImpl is defined in anonymous namespace above; LuaUI methods below use it.)
+#include <chrono>
+
+
+static double monotonicNow()
+{
+    using namespace std::chrono;
+    static const auto start = steady_clock::now();
+    return duration<double>(steady_clock::now() - start).count();
+}
+
+// ---------------------------------------------------------------------------
+// Lua class / constant registration
+// ---------------------------------------------------------------------------
+static void regFn(lua_State *L, const char *name, lua_CFunction fn)
+{
+    lua_pushcfunction(L, fn);
+    lua_setfield(L, -2, name);
+}
+static void setConst(lua_State *L, const char *name, long long v)
+{
+    lua_pushinteger(L, v);
+    lua_setglobal(L, name);
+}
+
+static void pushClass(lua_State *L, const char *metaName, lua_CFunction ctor, const luaL_Reg *methods)
+{
+    lua_newtable(L); // class table (methods)
+    regFn(L, "create", ctor);
+    regFn(L, "new", ctor);
+    for (const luaL_Reg *m = methods; m && m->name; ++m) regFn(L, m->name, m->func);
+    // metatable for instances
+    lua_newtable(L);
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, "__index");
+    lua_setfield(L, LUA_REGISTRYINDEX, metaName);
+}
+
+static void regClass(lua_State *L, const char *className, const char *metaName, lua_CFunction ctor, const luaL_Reg *methods)
+{
+    pushClass(L, metaName, ctor, methods);
+    lua_getglobal(L, "cclass");
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, className);
+    lua_pop(L, 2);
+}
+
+static int layers_ctor(lua_State *L) { return newInstance(L, "LuaLayersMeta"); }
+static int autocursor_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaAutoCursorMeta");
+    return 1;
+}
+static int fontinfo_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaFontInfoMeta");
+    return 1;
+}
+static int sounds_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaSoundsMeta");
+    return 1;
+}
+static int registry_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaRegistryMeta");
+    if (!lua_isnoneornil(L, 1)) {
+        const char *f = lua_tostring(L, 1);
+        lua_pushstring(L, f ? f : "");
+        lua_setfield(L, -2, "file");
+    }
+    return 1;
+}
+static int measuretime_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaMeasureTimeMeta");
+    lua_pushnumber(L, G->now);
+    lua_setfield(L, -2, "t0");
+    return 1;
+}
+static int splitpath_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaSplitPathMeta");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "path");
+    return 1;
+}
+static int datasort_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaDataSortMeta");
+    return 1;
+}
+static int logscreeninfo_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaLogScreenInfoMeta");
+    return 1;
+}
+static int mixer_ctor(lua_State *L)
+{
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaMixerMeta");
+    return 1;
+}
+
+static void dsEnsureTable(lua_State *L, const char *name)
+{
+    lua_getfield(L, 1, name);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, 1, name);
+    }
+}
+static int ds_ResetMark(lua_State *L)
+{
+    lua_newtable(L);
+    lua_setfield(L, 1, "__marks");
+    lua_newtable(L);
+    lua_setfield(L, 1, "__seq");
+    return 0;
+}
+static int ds_Insert(lua_State *L)
+{
+    dsEnsureTable(L, "__seq");
+    int n = (int)lua_rawlen(L, -1);
+    lua_pushinteger(L, optInt(L, 2, 0));
+    lua_rawseti(L, -2, n + 1);
+    lua_pop(L, 1);
+    return 0;
+}
+static int ds_size(lua_State *L)
+{
+    dsEnsureTable(L, "__seq");
+    int n = (int)lua_rawlen(L, -1);
+    lua_pop(L, 1);
+    lua_pushinteger(L, n);
+    return 1;
+}
+static int ds_getPersonalIndex(lua_State *L) { lua_pushinteger(L, -1); return 1; }
+static int ds_GetProtect(lua_State *L) { lua_pushboolean(L, 0); return 1; }
+static int ds_Toggle(lua_State *L)
+{
+    dsEnsureTable(L, "__marks");
+    int idx = optInt(L, 2, 0);
+    lua_rawgeti(L, -1, idx);
+    bool cur = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    lua_pushboolean(L, !cur);
+    lua_rawseti(L, -2, idx);
+    lua_pop(L, 1);
+    return 0;
+}
+static int ds_DeleteData(lua_State *L)
+{
+    lua_newtable(L);
+    lua_setfield(L, 1, "__marks");
+    return 0;
+}
+static int ds_delete(lua_State *L) { return 0; }
+static int lsi_size(lua_State *L) { lua_pushinteger(L, 0); return 1; }
+static int mx_noop(lua_State *L) { return 0; }
+static int mx_getMasterVolume(lua_State *L) { lua_pushinteger(L, 100); return 1; }
+static int mx_getMasterMute(lua_State *L) { lua_pushboolean(L, 0); return 1; }
+
+static int ll_onGameSpeedChanged(lua_State *L)
+{
+    // returns an object with setCallback(cb) - invoke cb immediately
+    lua_newtable(L);
+    luaL_setmetatable(L, "LuaSpeedObjMeta");
+    // stored callback is the argument
+    if (!lua_isnoneornil(L, 2)) {
+        lua_pushvalue(L, 2);
+        lua_setfield(L, -2, "cb");
+    }
+    return 1;
+}
+static int speed_setCallback(lua_State *L)
+{
+    if (lua_isfunction(L, 2)) {
+        lua_pushvalue(L, 2);
+        lua_call(L, 0, 0);
+    }
+    return 0;
+}
+
+static const luaL_Reg kLayersMethods[] = {
+    {"add", ll_add},
+    {"Insert", ll_add},
+    {"Delete", ll_remove},
+    {"remove", ll_remove},
+    {"removeLayer", ll_removeLayer},
+    {"insertLayer", ll_insertLayer},
+    {"insertPNARefLayer", ll_insertPNARefLayer},
+    {"insertNullLayer", ll_insertNullLayer},
+    {"insertTextLayer", ll_insertTextLayer},
+    {"insertMovieLayer", ll_insertMovieLayer},
+    {"insertThumbnailLayer", ll_insertThumbnailLayer},
+    {"deleteThumbnail", ll_deleteThumbnail},
+    {"insertPreviewLayer", ll_insertNullGeneric},
+    {"insertLogPreviewLayer", ll_insertNullGeneric},
+    {"insertLogLayer", ll_insertLogLayer},
+    {"insertCommandLineLayer", ll_insertNullGeneric},
+    {"setCameraLayer", ll_noopBool},
+    {"setClipLayer", ll_noopBool},
+    {"getLogTextInfo", ll_getLogTextInfo},
+    {"setLogTextStart", ll_setLogTextStart},
+    {"pageUpLogText", ll_pageUpLogText},
+    {"onWheelMouseLogLayer", ll_onWheelMouseLogLayer},
+    {"setLogTextEnd", ll_noop0},
+    {"setSnap2", ll_setSnap},
+    {"hitTestLogLayerText", ll_logHitText},
+    {"stopLogVoice", ll_noop},
+    {"startLogVoice", ll_noop},
+    {"getIndexLogLayerText", ll_logIndexByIdx},
+    {"getLogTextRectIndex", ll_logRectByIdx},
+    {"initSubLayer", ll_initSubLayer},
+    {"setSubLayerVisible", ll_setSubLayerVisible},
+    {"setSubLayerParam", ll_setSubLayerParam},
+    {"getSubLayerParam", ll_getSubLayerParam},
+    {"setSubLayerHitTest", ll_setSubLayerHitTest},
+    {"clearHitTestAll", ll_clearHitTestAll},
+    {"setParam", ll_setParam},
+    {"getParam", ll_getParam},
+    {"setVisible", ll_setVisible},
+    {"isVisible", ll_isVisible},
+    {"setParent", ll_setParent},
+    {"forwardLayerOrder", ll_forwardLayerOrder},
+    {"swapLayerOrder", ll_swapLayerOrder},
+    {"getCursorPos", ll_getCursorPos},
+    {"setOverlaySet", ll_setOverlaySet},
+    {"setForceBG", ll_setForceBG},
+    {"setSnap", ll_setSnap},
+    {"copySnap", ll_copySnap},
+    {"rtSnap", ll_rtSnap},
+    {"removeSnap", ll_removeSnap},
+    {"startTransition", ll_startTransition},
+    {"isTransition", ll_isTransition},
+    {"isEffect", ll_isEffect},
+    {"setEffect", ll_setEffect},
+    {"startEffect", ll_startEffect},
+    {"cancelEffect", ll_cancelEffect},
+    {"setSubLayerEffect", ll_setSubLayerEffect},
+    {"startSubLayerEffect", ll_startSubLayerEffect},
+    {"cancelSubLayerEffect", ll_cancelSubLayerEffect},
+    {"setText", ll_setText},
+    // effectText has the same parameter layout as setText; the typewriter
+    // effect itself is driven by the script preview timer.
+    {"effectText", ll_setText},
+    {"clearText", ll_clearText},
+    {"updateTextColor", ll_updateTextColor},
+    {"onGameSpeedChanged", ll_onGameSpeedChanged},
+    {"getScreenAspect", ll_getScreenAspect},
+    // no-ops that scripts call for animation / misc features
+    {"setAnimation", ll_noop},
+    {"startAnimation", ll_noop},
+    {"stopAnimation", ll_noop},
+    {"setCallback", ll_noop},
+    {"setClipLayer", ll_noop},
+    {"setCameraLayer", ll_noop},
+    {"setBlurCount", ll_noop},
+    {"l2d_setRandomAnim", ll_noop},
+    {"getSubLayerEffect", ll_noop0},
+    {"isAnimation", ll_noop0},
+    {"getAnimationState", ll_noop0},
+    {"getLayerSize", ll_noop0},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kAutoCursorMethods[] = {
+    {"GetCursorPos", ac_GetCursorPos},
+    {"SetCursor", ac_SetCursor},
+    {"AutoCursor", ac_AutoCursor},
+    {"delete", ac_delete},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kFontInfoMethods[] = {
+    {"add", fi_add},
+    {"remove", fi_remove},
+    {"changeColor", fi_changeColor},
+    {"extention", fi_extention},
+    {"setText", ll_noop},
+    {"clearText", ll_noop},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kSoundsMethods[] = {
+    {"SndPlay", snd_SndPlay},
+    {"SndStop", snd_SndStop},
+    {"BgmPlay", snd_BgmPlay},
+    {"BgmStop", snd_BgmStop},
+    {"IsPlaying", snd_IsPlaying},
+    {"delete", snd_delete},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kRegistryMethods[] = {
+    {"GetDWORD", reg_GetDWORD},
+    {"IsKeyDWORD", reg_IsKeyDWORD},
+    {"SetDWORD", reg_SetDWORD},
+    {"delete", reg_delete},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kMeasureMethods[] = {
+    {"diff", mt_diff},
+    {"delete", mt_delete},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kSplitPathMethods[] = {
+    {"getExt", sp_getExt},
+    {"getFname", sp_getFname},
+    {"getDir", sp_getDir},
+    {"getDrive", sp_getDrive},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kDataSortMethods[] = {
+    {"ResetMark", ds_ResetMark},
+    {"Insert", ds_Insert},
+    {"size", ds_size},
+    {"getPersonalIndex", ds_getPersonalIndex},
+    {"GetProtect", ds_GetProtect},
+    {"Toggle", ds_Toggle},
+    {"DeleteData", ds_DeleteData},
+    {"delete", ds_delete},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kLogInfoMethods[] = {
+    {"size", lsi_size},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kMixerMethods[] = {
+    {"delete", mx_noop},
+    {"getMasterVolume", mx_getMasterVolume},
+    {"setMasterVolume", mx_noop},
+    {"getMasterMute", mx_getMasterMute},
+    {"setMasterMute", mx_noop},
+    {nullptr, nullptr}};
+
+static const luaL_Reg kSpeedObjMethods[] = {
+    {"setCallback", speed_setCallback},
+    {nullptr, nullptr}};
+
+static void registerAPI(lua_State *L)
+{
+    // ---- constants -------------------------------------------------------
+    setConst(L, "ANSI_CHARSET", 0);
+    setConst(L, "SHIFTJIS_CHARSET", 128);
+    setConst(L, "GB2312_CHARSET", 134);
+    setConst(L, "CHINESEBIG5_CHARSET", 136);
+    setConst(L, "DATA_ORDER_DESC", 1);
+    setConst(L, "DATA_ORDER_ASC", 0);
+    setConst(L, "DATA_SORT_UPDATEDATE", 2);
+    setConst(L, "DATA_SORT_NAME", 0);
+    setConst(L, "DATA_MODE_QUICK", 1);
+    setConst(L, "DATA_MODE_AUTO", 2);
+    setConst(L, "DATA_MODE_NORMAL", 4);
+    setConst(L, "CURRENT_INPUT_MOUSE", 0);
+    setConst(L, "CURRENT_INPUT_KEY", 1);
+    setConst(L, "LUA_LAYER_STD", LAYER_STD);
+    setConst(L, "LUA_LAYER_PNA", LAYER_PNA);
+    setConst(L, "LUA_LAYER_EMOTE", LAYER_EMOTE);
+    setConst(L, "LUA_LAYER_LIVE2D", LAYER_LIVE2D);
+    setConst(L, "LUA_LAYER_SPINE", LAYER_SPINE);
+    setConst(L, "LUA_LAYER_EFFEKSEER", LAYER_EFFEKSEER);
+    setConst(L, "LUA_PARAM_POS", PARAM_POS);
+    setConst(L, "LUA_PARAM_SIZE", PARAM_SIZE);
+    setConst(L, "LUA_PARAM_COLOR", PARAM_COLOR);
+    setConst(L, "LUA_PARAM_SCALE", PARAM_SCALE);
+    setConst(L, "LUA_PARAM_RECT", PARAM_RECT);
+    setConst(L, "LUA_PARAM_ROTATE", PARAM_ROTATE);
+    setConst(L, "LUA_PARAM_CENTERZ", PARAM_CENTERZ);
+    setConst(L, "LUA_EFFECT_POS", EFFECT_POS);
+    setConst(L, "LUA_EFFECT_COLOR", EFFECT_COLOR);
+    setConst(L, "LUA_EFFECT_SCALE", EFFECT_SCALE);
+    setConst(L, "LUA_EFFECT_ROTATE", EFFECT_ROTATE);
+    setConst(L, "LUA_TRANSITION_NORMAL", TRANS_NORMAL);
+    setConst(L, "LUA_TRANSITION_ERASE", TRANS_ERASE);
+    setConst(L, "LUA_SKIPSPEED_NONE", 0);
+    setConst(L, "LUA_SKIPSPEED_OMIT", 1);
+    setConst(L, "LUA_REQUEST_CHANGELANGUAGE", REQ_CHANGELANGUAGE);
+    setConst(L, "LUA_REQUEST_GAME_PAUSED", REQ_GAME_PAUSED);
+    setConst(L, "LUA_REQUEST_GAME_UNPAUSED", REQ_GAME_UNPAUSED);
+    setConst(L, "LUA_REQUEST_RESUMEGAME", REQ_RESUMEGAME);
+    setConst(L, "LUA_REQUEST_RTSNAP", REQ_RTSNAP);
+    setConst(L, "LUA_REQUEST_SAVEGAME", REQ_SAVEGAME);
+    setConst(L, "LUA_REQUEST_LOADGAME", REQ_LOADGAME);
+    setConst(L, "LUA_REQUEST_QUICKSAVEGAME", REQ_QUICKSAVEGAME);
+    setConst(L, "LUA_REQUEST_QUICKLOADGAME", REQ_QUICKLOADGAME);
+    setConst(L, "LUA_REQUEST_TITLE", REQ_TITLE);
+    setConst(L, "LUA_REQUEST_QUIT", REQ_QUIT);
+    setConst(L, "LUA_REQUEST_SCREENMODE", REQ_SCREENMODE);
+    setConst(L, "LUA_REQUEST_UPDATEDATA", REQ_UPDATEDATA);
+    setConst(L, "LUA_REQUEST_MOUSEMOVE", REQ_MOUSEMOVE);
+    setConst(L, "LUA_REQUEST_ASPECTMODE", REQ_ASPECTMODE);
+    setConst(L, "LUA_REQUEST_BACKGAME", REQ_BACKGAME);
+    setConst(L, "LUA_REQUEST_AUTOLOADGAME", REQ_AUTOLOADGAME);
+    setConst(L, "LUA_REQUEST_LOG_VOICEPLAY", REQ_LOG_VOICEPLAY);
+    setConst(L, "LUA_REQUEST_MINIMIZED", REQ_MINIMIZED);
+    setConst(L, "LUA_REQUEST_NISMODE", REQ_NISMODE);
+    setConst(L, "LUA_REQUEST_SELECTLOADGAME", REQ_SELECTLOADGAME);
+    setConst(L, "LUA_REQUEST_SELECTSAVEGAME", REQ_SELECTSAVEGAME);
+    setConst(L, "LUA_REQUEST_UPDATEBGMCUT", REQ_UPDATEBGMCUT);
+    setConst(L, "LUA_REQUEST_UPDATEBGV", REQ_UPDATEBGV);
+    setConst(L, "LUA_REQUEST_UPDATEMSGSPEED", REQ_UPDATEMSGSPEED);
+    setConst(L, "LUA_REQUEST_VOICEREPEAT", REQ_VOICEREPEAT);
+    setConst(L, "LUA_REQUEST_WINDOWDBYDSIZE", REQ_WINDOWDBYDSIZE);
+    setConst(L, "LUA_REQUEST_WINDOWMINIMUMSIZE", REQ_WINDOWMINIMUMSIZE);
+    setConst(L, "LUA_STATE_DISABLEDATA", ST_DISABLEDATA);
+    setConst(L, "LUA_STATE_ENABLELOAD", ST_ENABLELOAD);
+    setConst(L, "LUA_STATE_ENABLELOG", ST_ENABLELOG);
+    setConst(L, "LUA_STATE_ENABLEQLOAD", ST_ENABLEQLOAD);
+    setConst(L, "LUA_STATE_ENABLESELECTLOAD", ST_ENABLESELECTLOAD);
+    setConst(L, "LUA_STATE_ENABLESKIP", ST_ENABLESKIP);
+    setConst(L, "LUA_STATE_ENABLEVOICEREPEAT", ST_ENABLEVOICEREPEAT);
+    setConst(L, "LUA_STATE_MSGAUTO", ST_MSGAUTO);
+    setConst(L, "LUA_STATE_MSGCTRLSKIP", ST_MSGCTRLSKIP);
+    setConst(L, "LUA_STATE_MSGHIDE", ST_MSGHIDE);
+    setConst(L, "LUA_STATE_MSGOPEN", ST_MSGOPEN);
+    setConst(L, "LUA_STATE_MSGSKIP", ST_MSGSKIP);
+    setConst(L, "LUA_STATE_TRANSITION", ST_TRANSITION);
+    setConst(L, "LUA_KEYCODE_UP", KEY_UP);
+    setConst(L, "LUA_KEYCODE_DOWN", KEY_DOWN);
+    setConst(L, "LUA_KEYCODE_LEFT", KEY_LEFT);
+    setConst(L, "LUA_KEYCODE_RIGHT", KEY_RIGHT);
+    setConst(L, "LUA_KEYCODE_ENTER", KEY_ENTER);
+    setConst(L, "LUA_KEYCODE_SPACE", KEY_SPACE);
+    setConst(L, "LUA_KEYCODE_PAGEUP", KEY_PAGEUP);
+    setConst(L, "LUA_KEYCODE_PAGEDOWN", KEY_PAGEDOWN);
+    setConst(L, "LUA_KEYCODE_HOME", KEY_HOME);
+    setConst(L, "LUA_KEYCODE_END", KEY_END);
+    // confirm dialog ids
+    setConst(L, "LUA_CONFIRM_ALBUM", 1);
+    setConst(L, "LUA_CONFIRM_LOAD", 2);
+    setConst(L, "LUA_CONFIRM_MEMLOAD", 3);
+    setConst(L, "LUA_CONFIRM_OVERWRITE", 4);
+    setConst(L, "LUA_CONFIRM_QUICKLOAD", 5);
+    setConst(L, "LUA_CONFIRM_QUIT", 6);
+    setConst(L, "LUA_CONFIRM_SELECTLOAD", 7);
+    setConst(L, "LUA_CONFIRM_TITLE", 8);
+    setConst(L, "LUA_CONFIRM_DEFAULT", 9);
+    setConst(L, "LUA_CONFIRM_CHANGESCN", 20);
+    setConst(L, "LUA_CONFIRM_NMSSAVE", 21);
+    setConst(L, "LUA_CONFIRM_SCNTOP", 22);
+    setConst(L, "LUA_CONFIRM_DELETEGAME", 23);
+    setConst(L, "LUA_CONFIRM_OK", 24);
+    setConst(L, "LUA_CONFIRM_NMSLOAD", 25);
+    setConst(L, "LUA_CONFIRM_RENMS", 26);
+    setConst(L, "g_EnableGalleryAfter", 0);
+    lua_pushboolean(L, 0);
+    lua_setglobal(L, "g_EnableGalleryAfter");
+    lua_pushboolean(L, 0);
+    lua_setglobal(L, "g_EnableNMS");
+    lua_pushboolean(L, 0);
+    lua_setglobal(L, "g_EnableTips");
+    lua_pushboolean(L, 0);
+    lua_setglobal(L, "_buttonrepeat");
+    lua_pushboolean(L, 0);
+    lua_setglobal(L, "g_UseTips");
+    lua_pushboolean(L, 0);
+    lua_setglobal(L, "g_UseArrowViewBase");
+
+    // ---- cclass / cfunc tables ------------------------------------------
+    lua_newtable(L);
+    lua_setglobal(L, "cclass");
+    lua_newtable(L);
+    lua_setglobal(L, "cfunc");
+
+    regClass(L, "lua_Layers", "LuaLayersMeta", layers_ctor, kLayersMethods);
+    regClass(L, "lua_AutoCursor", "LuaAutoCursorMeta", autocursor_ctor, kAutoCursorMethods);
+    regClass(L, "CLegacyFontInfo", "LuaFontInfoMeta", fontinfo_ctor, kFontInfoMethods);
+    regClass(L, "lua_Sounds", "LuaSoundsMeta", sounds_ctor, kSoundsMethods);
+    regClass(L, "lua_Registry", "LuaRegistryMeta", registry_ctor, kRegistryMethods);
+    regClass(L, "lua_MeasureTime", "LuaMeasureTimeMeta", measuretime_ctor, kMeasureMethods);
+    regClass(L, "lua_SplitPath", "LuaSplitPathMeta", splitpath_ctor, kSplitPathMethods);
+    regClass(L, "lua_DataSort", "LuaDataSortMeta", datasort_ctor, kDataSortMethods);
+    regClass(L, "lua_LogScreeInfo", "LuaLogScreenInfoMeta", logscreeninfo_ctor, kLogInfoMethods);
+    regClass(L, "lua_Mixer", "LuaMixerMeta", mixer_ctor, kMixerMethods);
+
+    // metatables for non-class helpers
+    lua_newtable(L); // methods table
+    regFn(L, "setCallback", speed_setCallback);
+    lua_newtable(L); // metatable
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, "__index");
+    lua_setfield(L, LUA_REGISTRYINDEX, "LuaSpeedObjMeta");
+    lua_pop(L, 1);
+
+    // cclass.lua_formatFloat
+    lua_getglobal(L, "cclass");
+    regFn(L, "lua_formatFloat", ff_call);
+    lua_pop(L, 1);
+
+    // new_local alias for lua_SplitPath (scripts call cclass.lua_SplitPath.new_local)
+    lua_getglobal(L, "cclass");
+    lua_getfield(L, -1, "lua_SplitPath");
+    lua_pushcfunction(L, splitpath_ctor);
+    lua_setfield(L, -2, "new_local");
+    lua_pop(L, 2);
+
+    // lua_LogScreeInfo.new_local
+    lua_getglobal(L, "cclass");
+    lua_getfield(L, -1, "lua_LogScreeInfo");
+    lua_pushcfunction(L, logscreeninfo_ctor);
+    lua_setfield(L, -2, "new_local");
+    lua_pop(L, 2);
+
+    // lua_SplitPath.getFname etc also available on class table (scripts call method on instance)
+
+    // ---- cfunc ------------------------------------------------------------
+    lua_getglobal(L, "cfunc");
+    regFn(L, "LegacyGame__lua_GetFlag", cf_GetFlag);
+    regFn(L, "LegacyGame__lua_SetFlag", cf_SetFlag);
+    regFn(L, "LegacyGame__lua_GetVariable", cf_GetVariable);
+    regFn(L, "LegacyGame__lua_SetVariable", cf_SetVariable);
+    regFn(L, "LegacyGame__lua_GetString", cf_GetString);
+    regFn(L, "LegacyGame__lua_SetString", cf_SetString);
+    regFn(L, "LegacyGame__lua_GetGameState", cf_GetGameState);
+    regFn(L, "LegacyGame__lua_SetGameState", cf_SetGameState);
+    regFn(L, "LegacyGame__lua_GetGameSpeed", cf_GetGameSpeed);
+    regFn(L, "LegacyGame__lua_Request", cf_Request);
+    regFn(L, "LegacyGame__lua_RequestInterrupt", cf_RequestInterrupt);
+    regFn(L, "LegacyGame__lua_RequestPreview", cf_RequestPreview);
+    regFn(L, "LegacyGame__lua_RequestShell", cf_RequestShell);
+    regFn(L, "LegacyGame__lua_RequestVolumeUpdate", cf_RequestVolumeUpdate);
+    regFn(L, "LegacyGame__lua_SelectItem", cf_SelectItem);
+    regFn(L, "LegacyGame__lua_SetLoadProc", cf_SetLoadProc);
+    regFn(L, "LegacyGame__lua_SetSaveComment", cf_SetSaveComment);
+    regFn(L, "D3DApp__lua_PostMouseMove", cf_PostMouseMove);
+    regFn(L, "D3DApp__lua_getCurrentInput", cf_getCurrentInput);
+    regFn(L, "CSaveDataManager__lua_FindNewData", cf_FindNewData);
+    regFn(L, "CSaveDataManager__lua_GetEnabled", cf_GetEnabled);
+    regFn(L, "CSaveDataManager__lua_GetSaveDataDate", cf_GetSaveDataDate);
+    regFn(L, "CSaveDataManager__lua_GetSaveDataText", cf_GetSaveDataText);
+    regFn(L, "CSaveDataManager__lua_GetSavePath", cf_SavePath);
+    regFn(L, "CSaveDataManager__lua_GetThumbnailPath", cf_ThumbnailPath);
+    regFn(L, "CSaveDataManager__lua_IsData", cf_IsData);
+    regFn(L, "CSaveDataManager__lua_IsResume", cf_IsResume);
+    lua_pop(L, 1);
+
+    // ---- global helper functions -----------------------------------------
+    lua_pushcfunction(L, gf_getLangPatchFlag);
+    lua_setglobal(L, "getLangPatchFlag");
+    lua_pushcfunction(L, gf_getGraphicsType);
+    lua_setglobal(L, "getGraphicsType");
+    lua_pushcfunction(L, gf_getSoundVolume);
+    lua_setglobal(L, "getSoundVolume");
+    lua_pushcfunction(L, gf_getLocalSelectText);
+    lua_setglobal(L, "getLocalSelectText");
+    lua_pushcfunction(L, gf_getLocalSelectKey);
+    lua_setglobal(L, "getLocalSelectKey");
+    lua_pushcfunction(L, gf_getSystemvoiceNo);
+    lua_setglobal(L, "getSystemvoiceNo");
+    lua_pushcfunction(L, gf_playSystemVoice);
+    lua_setglobal(L, "playSystemVoice");
+    lua_pushcfunction(L, gf_playSystemVoiceNo);
+    lua_setglobal(L, "playSystemVoiceNo");
+    lua_pushcfunction(L, gf_getEffectRate);
+    lua_setglobal(L, "getEffectRate");
+    lua_pushcfunction(L, gf_ArcGraphicOpenTest);
+    lua_setglobal(L, "ArcGraphicOpenTest");
+    lua_pushcfunction(L, gf_OpenFileTest);
+    lua_setglobal(L, "OpenFileTest");
+}
+
+static bool runChunk(lua_State *L, const std::string &name, const std::vector<uint8_t> &bytes, std::string &err)
+{
+    if (luaL_loadbuffer(L, (const char *)bytes.data(), bytes.size(), name.c_str()) != LUA_OK) {
+        const char *m = lua_tostring(L, -1);
+        err = name + ": load: " + (m ? m : "?");
+        lua_pop(L, 1);
+        return false;
+    }
+    if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+        const char *m = lua_tostring(L, -1);
+        err = name + ": " + (m ? m : "?");
+        lua_pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// LuaUI public interface
+// ---------------------------------------------------------------------------
+LuaUI::LuaUI() {}
+LuaUI::~LuaUI() { shutdown(); }
+
+bool LuaUI::init(ResourceManager &res, const std::string &gameDir, const std::string &dataDir,
+                 SDL_Renderer *ren, const Callbacks &cb)
+{
+    if (d_) shutdown();
+    d_ = new LuaUIImpl();
+    G = d_;
+    d_->res = &res;
+    d_->ren = ren;
+    d_->gameDir = gameDir;
+    d_->dataDir = dataDir;
+    d_->cb = cb;
+    d_->t0 = d_->now = monotonicNow();
+
+    // pick CJK font
+    const char *fontCandidates[] = {
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/simsun.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+    };
+    for (auto p : fontCandidates)
+        if (fileExists(p)) { d_->fontPath = p; break; }
+
+    lua_State *L = luaL_newstate();
+    if (!L) {
+        d_->lastError = "luaL_newstate failed";
+        d_->ok = false;
+        return false;
+    }
+    d_->L = L;
+    luaL_openlibs(L);
+    registerAPI(L);
+
+    // load the script suite (same order as LegacyGame.inc)
+    const char *scripts[] = {
+        "ArcFileName", "GameInfo", "LegacyGame_utf8", "LocalizeInfo", "VariableSize", "VersionInfo",
+        "menu_base", "ui_button", "ui_GaugeBar", "ui_language", "ui_scrollbar",
+        "menu_config", "menu_gallery", "LegacyGame"};
+    for (auto s : scripts) {
+        std::vector<uint8_t> bytes;
+        std::string file = std::string(s) + ".lua";
+        if (!res.read(file, ResKind::Script, bytes)) {
+            if (!res.read(std::string(s) + "_utf8.lua", ResKind::Script, bytes)) {
+                d_->log("script not found: %s", file.c_str());
+                continue;
+            }
+        }
+        std::string err;
+        if (!runChunk(L, s, bytes, err)) {
+            d_->lastError = err;
+            d_->ok = false;
+            d_->log("LOAD FAIL %s", err.c_str());
+        } else if (d_->logOn) {
+            d_->log("loaded script %s (%zu bytes)", s, bytes.size());
+        }
+    }
+    if (!d_->ok) return false;
+    // Some LegacyGame builds route right-button-down through the native engine
+    // directly (the scripts only define onRButtonDownMessageWindow /
+    // onRButtonDownDialog and the per-menu MenuRButtonDown handlers, but no
+    // global onRButtonDown). Mirror onRButtonUp's routing when the global is
+    // missing so right-click reaches the script's RD handling (hide message
+    // window / open context menu / stop skip).
+    static const char *kRButtonFallback =
+        "if onRButtonDown == nil then "
+        "  onRButtonDown = function(setName, a1, a2, a3, a4, a5)\n"
+        "    if setName == 'system' then\n"
+        "      if onRButtonDownMessageWindow then onRButtonDownMessageWindow(setName, a1, a2, a3, a4, a5) end\n"
+        "    elseif setName == 'dialog' then\n"
+        "      if onRButtonDownDialog then onRButtonDownDialog(setName, a1, a2, a3, a4, a5) end\n"
+        "    else\n"
+        "      local info = g_cmdLineInfo and g_cmdLineInfo.ptr\n"
+        "      if info and info.MenuInf and setName == info.MenuInf.SetName then\n"
+        "        if info.MenuRButtonDown then info:MenuRButtonDown(setName, a1, a2, a3, a4, a5) end\n"
+        "        return\n"
+        "      end\n"
+        "      if g_Menu then\n"
+        "        for _, m in pairs(g_Menu) do\n"
+        "          if m.ptr and m.ptr.MenuInf and setName == m.ptr.MenuInf.SetName then\n"
+        "            if m.ptr.MenuRButtonDown then m.ptr:MenuRButtonDown(setName, a1, a2, a3, a4, a5) end\n"
+        "            break\n"
+        "          end\n"
+        "        end\n"
+        "      end\n"
+        "    end\n"
+        "  end\n"
+        "end";
+    if (luaL_dostring(L, kRButtonFallback) != LUA_OK) {
+        const char *m = lua_tostring(L, -1);
+        d_->log("rbutton fallback: %s", m ? m : "?");
+        lua_pop(L, 1);
+    }
+    d_->initialized = true;
+    return true;
+}
+
+void LuaUI::shutdown()
+{
+    if (!d_) return;
+    if (d_->L) {
+        lua_close(d_->L);
+        d_->L = nullptr;
+    }
+    if (d_->ren) {
+        for (auto &kv : d_->texCache) if (kv.second) SDL_DestroyTexture(kv.second);
+        for (auto &kv : d_->textTex) if (kv.second) SDL_DestroyTexture(kv.second);
+    }
+    for (auto &kv : d_->fonts) if (kv.second) TTF_CloseFont(kv.second);
+    d_->fonts.clear();
+    d_->texCache.clear();
+    d_->textTex.clear();
+    delete d_;
+    d_ = nullptr;
+    if (G == nullptr || G == d_) G = nullptr;
+}
+
+void LuaUI::update(double dt)
+{
+    if (!d_ || !d_->L) return;
+    d_->now += dt;
+    d_->tickEffects(dt);
+    d_->tickTransitions(dt);
+    // Per-frame script update: the native engine calls addFrame(setName, deltaMs)
+    // for each active layer set (drives SaveJob refresh, auto-mode preview timer,
+    // tip/log fades, sliders, etc.).
+    if (d_->initialized) {
+        for (auto &sp : d_->sets) {
+            bool anyVis = false;
+            for (auto &lp : sp->layers) if (lp->visible) { anyVis = true; break; }
+            if (!anyVis) continue;
+            lua_getglobal(d_->L, "addFrame");
+            if (lua_isfunction(d_->L, -1)) {
+                lua_pushstring(d_->L, sp->name.c_str());
+                lua_pushnumber(d_->L, dt * 1000.0);
+                if (lua_pcall(d_->L, 2, 0, 0) != LUA_OK) d_->setErr("addFrame");
+            } else {
+                lua_pop(d_->L, 1);
+            }
+        }
+    }
+    if (d_->initialized && hasFunction("isSystemEffect")) {
+        if (lua_getglobal(d_->L, "isSystemEffect") == LUA_TFUNCTION) {
+            if (lua_pcall(d_->L, 0, 0, 0) != LUA_OK) {
+                const char *m = lua_tostring(d_->L, -1);
+                std::string em = std::string("isSystemEffect: ") + (m ? m : "?");
+                if (em != d_->lastError) {
+                    d_->lastError = em;
+                    d_->log("ERROR %s", d_->lastError.c_str());
+                }
+                lua_pop(d_->L, 1);
+            }
+        } else {
+            lua_pop(d_->L, 1);
+        }
+    }
+    // Per-frame message-window menu update (native engine drives the script's
+    // MessageWindow MenuEffect / button focus / hover toolbar).
+    if (d_->initialized && hasFunction("isSystemEffect")) {
+        static const char *kMsgUpdate =
+            "if g_MenuMsgWin and g_MenuMsgWin.MenuEffect then g_MenuMsgWin:MenuEffect() end";
+        if (luaL_dostring(d_->L, kMsgUpdate) != LUA_OK) d_->setErr("msgUpdate");
+    }
+    // Per-frame overlay/gesture-hint update (called by the native engine every frame).
+    // updateOverlay(gestureIndex, mouseActive, elapsedMs): with mouseActive=false and
+    // elapsedMs below the 300ms long-press threshold the script hides the hint layers.
+    if (d_->initialized && hasFunction("updateOverlay")) {
+        lua_getglobal(d_->L, "updateOverlay");
+        if (lua_isfunction(d_->L, -1)) {
+            lua_pushinteger(d_->L, 0);
+            lua_pushboolean(d_->L, 0);
+            lua_pushinteger(d_->L, 0);
+            if (lua_pcall(d_->L, 3, 0, 0) != LUA_OK) {
+                const char *m = lua_tostring(d_->L, -1);
+                if (d_->ok) {
+                    d_->lastError = std::string("updateOverlay: ") + (m ? m : "?");
+                    d_->log("ERROR %s", d_->lastError.c_str());
+                }
+                lua_pop(d_->L, 1);
+            }
+        } else {
+            lua_pop(d_->L, 1);
+        }
+    }
+}
+
+void LuaUI::render()
+{
+    if (!d_ || !d_->ren) return;
+    for (auto &sp : d_->sets) d_->renderLayerSet(sp.get());
+}
+
+bool LuaUI::onMouseMove(int x, int y)
+{
+    if (!d_ || !d_->L) return false;
+    d_->mouseX = x;
+    d_->mouseY = y;
+    if (!d_->initialized) return false;
+    LayerSet *ts = d_->inputSet();
+    if (!ts) return d_->paused;
+    int hit = d_->hitTestSet(ts, (float)x, (float)y);
+    lua_getglobal(d_->L, "onMouseMove");
+    if (lua_isfunction(d_->L, -1)) {
+        lua_pushstring(d_->L, ts->name.c_str());
+        lua_pushinteger(d_->L, -1);
+        lua_pushinteger(d_->L, hit);
+        lua_pushinteger(d_->L, x);
+        lua_pushinteger(d_->L, y);
+        lua_pushboolean(d_->L, 0);
+        if (lua_pcall(d_->L, 6, 0, 0) != LUA_OK) d_->setErr("onMouseMove");
+    } else {
+        lua_pop(d_->L, 1);
+    }
+    return hit >= 0 || d_->paused;
+}
+
+static void dispatchButton(LuaUIImpl *d, const char *fn, int x, int y)
+{
+    if (!d->initialized) return;
+    LayerSet *ts = d->inputSet();
+    if (!ts) return;
+    int hit = d->hitTestSet(ts, (float)x, (float)y);
+    if (d->logOn && hit >= 0)
+        d->log("%s %s hit=%d at (%d,%d)", fn, ts->name.c_str(), hit, x, y);
+    lua_getglobal(d->L, fn);
+    if (lua_isfunction(d->L, -1)) {
+        lua_pushstring(d->L, ts->name.c_str());
+        lua_pushinteger(d->L, -1);
+        lua_pushinteger(d->L, hit);
+        lua_pushinteger(d->L, x);
+        lua_pushinteger(d->L, y);
+        lua_pushboolean(d->L, 0);
+        if (lua_pcall(d->L, 6, 0, 0) != LUA_OK) d->setErr(fn);
+    } else {
+        lua_pop(d->L, 1);
+    }
+}
+
+bool LuaUI::onMouseDown(int x, int y, int button)
+{
+    if (!d_ || !d_->L) return false;
+    d_->mouseX = x;
+    d_->mouseY = y;
+    int hitAny = 0;
+    if (d_->initialized) {
+        LayerSet *ts = d_->inputSet();
+        if (ts) {
+            int h = d_->hitTestSet(ts, (float)x, (float)y);
+            if (h >= 0) {
+                hitAny = 1;
+                if (d_->logOn) d_->log("onMouseDown (%d,%d,btn%d) %s hit=%d", x, y, button, ts->name.c_str(), h);
+            }
+        }
+    }
+    const char *fn = button == SDL_BUTTON_LEFT ? "onLButtonDown"
+                     : button == SDL_BUTTON_RIGHT ? "onRButtonDown"
+                     : button == SDL_BUTTON_MIDDLE ? "onMButtonDown" : nullptr;
+    if (fn) dispatchButton(d_, fn, x, y);
+    return hitAny || d_->paused;
+}
+
+bool LuaUI::onMouseUp(int x, int y, int button)
+{
+    if (!d_ || !d_->L) return false;
+    d_->mouseX = x;
+    d_->mouseY = y;
+    const char *fn = button == SDL_BUTTON_LEFT ? "onLButtonUp"
+                     : button == SDL_BUTTON_RIGHT ? "onRButtonUp"
+                     : button == SDL_BUTTON_MIDDLE ? "onMButtonUp" : nullptr;
+    if (fn) dispatchButton(d_, fn, x, y);
+    return d_->paused;
+}
+
+bool LuaUI::onMouseWheel(int delta)
+{
+    if (!d_ || !d_->L || !d_->initialized) return false;
+    LayerSet *ts = d_->inputSet();
+    if (!ts) return d_->paused;
+    lua_getglobal(d_->L, "onMouseWheel");
+    if (lua_isfunction(d_->L, -1)) {
+        lua_pushstring(d_->L, ts->name.c_str());
+        lua_pushinteger(d_->L, delta);
+        if (lua_pcall(d_->L, 2, 0, 0) != LUA_OK) d_->setErr("onMouseWheel");
+    } else {
+        lua_pop(d_->L, 1);
+    }
+    return d_->paused;
+}
+
+bool LuaUI::onKey(int keycode, bool down)
+{
+    if (!d_ || !d_->L || !d_->initialized) return false;
+    if (!down) return false;
+    int code = keycode;
+    switch (keycode) {
+    case SDLK_UP: code = KEY_UP; break;
+    case SDLK_DOWN: code = KEY_DOWN; break;
+    case SDLK_LEFT: code = KEY_LEFT; break;
+    case SDLK_RIGHT: code = KEY_RIGHT; break;
+    case SDLK_RETURN: case SDLK_KP_ENTER: code = KEY_ENTER; break;
+    case SDLK_SPACE: code = KEY_SPACE; break;
+    case SDLK_PAGEUP: code = KEY_PAGEUP; break;
+    case SDLK_PAGEDOWN: code = KEY_PAGEDOWN; break;
+    case SDLK_HOME: code = KEY_HOME; break;
+    case SDLK_END: code = KEY_END; break;
+    default: break;
+    }
+    LayerSet *ts = d_->inputSet();
+    if (!ts) return d_->paused;
+    lua_getglobal(d_->L, "onKeyDown");
+    if (lua_isfunction(d_->L, -1)) {
+        lua_pushstring(d_->L, ts->name.c_str());
+        lua_pushinteger(d_->L, code);
+        lua_pushinteger(d_->L, 0);
+        lua_pushinteger(d_->L, 0);
+        if (lua_pcall(d_->L, 4, 0, 0) != LUA_OK) d_->setErr("onKeyDown");
+    } else {
+        lua_pop(d_->L, 1);
+    }
+    return d_->paused;
+}
+
+bool LuaUI::hasFunction(const char *name) const
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    bool f = lua_isfunction(d_->L, -1);
+    lua_pop(d_->L, 1);
+    return f;
+}
+
+bool LuaUI::callVoid(const char *name)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    if (lua_pcall(d_->L, 0, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+bool LuaUI::callInt(const char *name, int a)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushinteger(d_->L, a);
+    if (lua_pcall(d_->L, 1, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+bool LuaUI::callIntInt(const char *name, int a, int b)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushinteger(d_->L, a);
+    lua_pushinteger(d_->L, b);
+    if (lua_pcall(d_->L, 2, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+bool LuaUI::callString(const char *name, const std::string &a)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushlstring(d_->L, a.data(), a.size());
+    if (lua_pcall(d_->L, 1, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+bool LuaUI::callStringInt(const char *name, const std::string &a, int b)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushlstring(d_->L, a.data(), a.size());
+    lua_pushinteger(d_->L, b);
+    if (lua_pcall(d_->L, 2, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+bool LuaUI::callStringIntRet(const char *name, const std::string &a, int b, bool &isBool, bool &ret)
+{
+    isBool = false;
+    ret = false;
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushlstring(d_->L, a.data(), a.size());
+    lua_pushinteger(d_->L, b);
+    if (lua_pcall(d_->L, 2, 1, 0) != LUA_OK) { d_->setErr(name); return false; }
+    isBool = lua_isboolean(d_->L, -1) != 0;
+    ret = lua_toboolean(d_->L, -1) != 0;
+    lua_pop(d_->L, 1);
+    return true;
+}
+bool LuaUI::getGlobalBool(const char *name) const
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    bool v = lua_toboolean(d_->L, -1) != 0;
+    lua_pop(d_->L, 1);
+    return v;
+}
+
+bool LuaUI::callBool(const char *name, bool v)
+{
+    if (!d_ || !d_->L) return false;
+    lua_getglobal(d_->L, name);
+    if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
+    lua_pushboolean(d_->L, v ? 1 : 0);
+    if (lua_pcall(d_->L, 1, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+
+void LuaUI::setGameState(int id, bool v)
+{
+    if (d_) d_->state[id] = v;
+}
+
+bool LuaUI::getGameState(int id) const
+{
+    if (!d_) return false;
+    auto it = d_->state.find(id);
+    if (it != d_->state.end()) return it->second;
+    switch (id) {
+    case ST_ENABLELOAD: case ST_ENABLEQLOAD: case ST_ENABLESELECTLOAD:
+    case ST_ENABLELOG: case ST_ENABLESKIP: case ST_ENABLEVOICEREPEAT:
+        return true;
+    default: return false;
+    }
+}
+
+void LuaUI::appendLog(const std::string &name, const std::string &text)
+{
+    if (!d_) return;
+    std::string line;
+    if (!name.empty()) { line = name; if (!text.empty()) line += "　"; }
+    line += text;
+    d_->logLines.push_back(line);
+    if (d_->logLines.size() > 200) d_->logLines.erase(d_->logLines.begin());
+}
+
+void LuaUI::setMessageOpen(bool open)
+{
+    if (!d_) return;
+    d_->state[ST_MSGOPEN] = open;
+    if (!open) d_->state[ST_MSGHIDE] = true;
+}
+
+void LuaUI::setMessageHidden(bool hidden)
+{
+    if (d_) d_->state[ST_MSGHIDE] = hidden;
+}
+
+bool LuaUI::hasMessageWindow() const
+{
+    if (!d_) return false;
+    LayerSet *s = d_->getSet("system");
+    return s && (d_->findLayer(s, "Txt01") || d_->findLayer(s, "Msg01"));
+}
+
+void LuaUI::setMessageText(const std::string &name, const std::string &body)
+{
+    if (!d_) return;
+    LayerSet *s = d_->getSet("system");
+    if (!s) return;
+    Layer *txt = d_->findLayer(s, "Txt01");
+    if (txt && txt->isText) {
+        txt->text = body;
+        txt->fontSize = 32;
+        txt->textARGB = 0xFFFFFFFF;
+        txt->textHasColor = true;
+        txt->textColor[0] = txt->textColor[1] = txt->textColor[2] = txt->textColor[3] = 1.f;
+        txt->textScale = 1.f;
+        if (txt->w < 32.f) txt->w = 1600.f;
+    }
+    Layer *nm = d_->findLayer(s, "Name01");
+    if (nm && nm->isText) {
+        nm->text = name;
+        nm->fontSize = 38;
+        nm->textARGB = 0xFFFFE4AA;
+        nm->textHasColor = true;
+        nm->textColor[0] = 1.f; nm->textColor[1] = 228.f / 255.f; nm->textColor[2] = 170.f / 255.f; nm->textColor[3] = 1.f;
+        nm->textScale = 1.f;
+        if (nm->w >= 32.f && nm->w < 400.f) nm->w = 700.f;
+    }
+}
+
+void LuaUI::setRegistryDword(const char *key, int value)
+{
+    if (d_ && key) {
+        d_->registry[key] = value;
+        d_->registryDirty = true;
+    }
+}
+
+void LuaUI::setRegistryDefault(const char *key, int value)
+{
+    if (d_ && key && d_->registry.find(key) == d_->registry.end()) {
+        d_->registry[key] = value;
+        d_->registryDirty = true;
+    }
+}
+
+bool LuaUI::hasRegistryKey(const char *key) const
+{
+    return d_ && key && d_->registry.find(key) != d_->registry.end();
+}
+
+bool LuaUI::loadRegistryFile(const std::string &path)
+{
+    if (!d_) return false;
+    std::string text;
+    if (!readWholeFile(path, text)) return false;
+    size_t pos = 0;
+    int n = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        std::string line = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = (end == std::string::npos) ? text.size() : end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        std::string k = line.substr(0, eq);
+        const char *vs = line.c_str() + eq + 1;
+        char *ve = nullptr;
+        long v = strtol(vs, &ve, 10);
+        if (ve == vs) continue;
+        d_->registry[k] = (int)v;
+        ++n;
+    }
+    d_->registryDirty = false;
+    return n > 0;
+}
+
+bool LuaUI::saveRegistryFile(const std::string &path)
+{
+    if (!d_) return false;
+    std::vector<std::string> keys;
+    keys.reserve(d_->registry.size());
+    for (auto &kv : d_->registry) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
+    std::string out;
+    for (auto &k : keys) {
+        out += k;
+        out += '=';
+        out += std::to_string(d_->registry[k]);
+        out += '\n';
+    }
+    bool ok = writeWholeFile(path, out);
+    return ok;
+}
+
+bool LuaUI::flushRegistryFile(const std::string &path)
+{
+    if (!d_ || !d_->registryDirty) return true;
+    bool ok = saveRegistryFile(path);
+    if (ok) d_->registryDirty = false;
+    return ok;
+}
+
+void LuaUI::syncConfigTabs()
+{
+    if (!d_ || !d_->L) return;
+    static const char *kSync =
+        "if g_Menu and g_Menu.Config and g_Menu.Config.ptr and g_configPage and g_configPage > 0 then\n"
+        "  local p = g_Menu.Config.ptr\n"
+        "  if p.SetConfigButtonActive and p.MenuInf and p.MenuInf.enabled then\n"
+        "    p:SetConfigButtonActive(g_configPage)\n"
+        "  end\n"
+        "end";
+    if (luaL_dostring(d_->L, kSync) != LUA_OK) {
+        const char *m = lua_tostring(d_->L, -1);
+        d_->log("syncConfigTabs: %s", m ? m : "?");
+        lua_pop(d_->L, 1);
+    }
+}
+
+void LuaUI::dropModalMenus()
+{
+    if (!d_ || !d_->L) return;
+    static const char *chunk =
+        "if g_Menu and g_Menu.Config then g_Menu.Config.ptr = nil end; "
+        "g_MenuDialog = nil; g_confirmDialog = 0; g_SavedDataUpdateWeight = nil; "
+        "if cclass and cclass.lua_Layers then "
+        "  local L = cclass.lua_Layers.create(cclass.lua_Layers); "
+        "  L:remove('configBase'); L:remove('dialog'); "
+        "end";
+    if (luaL_dostring(d_->L, chunk) != LUA_OK) {
+        const char *m = lua_tostring(d_->L, -1);
+        d_->log("dropModalMenus: %s", m ? m : "?");
+        lua_pop(d_->L, 1);
+    }
+}
+
+const std::string &LuaUI::lastError() const
+{
+    static const std::string empty;
+    return d_ ? d_->lastError : empty;
+}
+bool LuaUI::ok() const { return d_ && d_->ok; }
+void LuaUI::setLog(bool v)
+{
+    if (d_) d_->logOn = v;
+}
+void LuaUI::setFlag(int id, bool v)
+{
+    if (d_) d_->flags[id] = v;
+}
+bool LuaUI::getFlag(int id) const
+{
+    if (!d_) return false;
+    auto it = d_->flags.find(id);
+    return it != d_->flags.end() && it->second;
+}
+void LuaUI::setVariable(int id, double v)
+{
+    if (d_) d_->vars[id] = v;
+}
+double LuaUI::getVariable(int id) const
+{
+    if (!d_) return 0.0;
+    auto it = d_->vars.find(id);
+    return it == d_->vars.end() ? 0.0 : it->second;
+}
+void LuaUI::setStringVar(int id, const std::string &s)
+{
+    if (d_) d_->strs[id] = s;
+}
+std::string LuaUI::getStringVar(int id) const
+{
+    if (!d_) return "";
+    auto it = d_->strs.find(id);
+    return it == d_->strs.end() ? "" : it->second;
+}
+
+bool LuaUI::hasLayers() const
+{
+    if (!d_) return false;
+    for (auto &sp : d_->sets) {
+        if (!sp->layers.empty()) return true;
+    }
+    return false;
+}
+
+bool LuaUI::hasLayerSet(const char *name) const
+{
+    if (!d_ || !name) return false;
+    LuaUIImpl *d = d_;
+    LayerSet *s = d->getSet(name);
+    return s && !s->layers.empty();
+}
+
+void LuaUI::dumpState()
+{
+    if (!d_) return;
+    d_->log("--- layer sets: %zu ---", d_->sets.size());
+    for (auto &sp : d_->sets) {
+        d_->log("SET %s layers=%zu trans=%d", sp->name.c_str(), sp->layers.size(), (int)sp->trans.active);
+        for (auto &lp : sp->layers) {
+            Layer *l = lp.get();
+            d_->log("  layer %s type=%d vis=%d pos=(%.0f,%.0f) size=(%.0f,%.0f) alpha=%.2f subs=%zu parent=%s",
+                    l->key.c_str(), l->type, (int)l->visible, l->x, l->y, l->w, l->h, l->color.a, l->subs.size(),
+                    l->parent.c_str());
+            if (l->type == LAYER_PNA || l->type == LAYER_REF) {
+                std::string list;
+                for (auto &sb : l->subs) {
+                    if (sb.visible) {
+                        char b[96];
+                        snprintf(b, sizeof(b), "%d(x%.0f,y%.0f c%.2f,%.2f,%.2f,%.2f%s)", sb.id, sb.x, sb.y,
+                                 sb.color.r, sb.color.g, sb.color.b, sb.color.a, sb.hitTest ? ",hit" : "");
+                        list += b;
+                    }
+                }
+                d_->log("    visible subs: %s", list.c_str());
+            }
+        }
+    }
+}

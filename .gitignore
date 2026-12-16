@@ -1,0 +1,20 @@
+# Build artifacts
+build/
+cmake-build-*/
+
+# Runtime / local data
+*.log
+*.tmp
+saves/
+savedata/
+config.txt
+readstate.txt
+lua_registry.txt
+
+# Local editor/IDE
+.vscode/
+.idea/
+*.swp
+
+# Screenshots (contain game artwork; keep locally only)
+docs/*.png

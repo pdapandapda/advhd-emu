@@ -1,0 +1,118 @@
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+
+#include <SDL.h>
+
+class ResourceManager;
+struct LuaUIImpl;
+
+// ---------------------------------------------------------------------------
+// LuaUI: runs the game's own Lua UI scripts (LegacyGame.lua, menu_*.lua, ...)
+// on an embedded Lua 5.3 VM.  The emulator provides the engine native API
+// (layer system, input, save/config callbacks) and draws the resulting layer
+// tree on top of the game scene.  No game-specific UI is hardcoded here:
+// any AdvHD/WillPlus title carrying the same script suite is driven by its
+// own scripts.
+// ---------------------------------------------------------------------------
+class LuaUI {
+public:
+    struct Callbacks {
+        std::function<void(int code, int arg)> onRequest;
+        // Save slot query: fills date / comment / resume flag for slot index
+        std::function<bool(int slot, std::string &date, std::string &text, bool &isResume)> onSaveQuery;
+        std::function<void(int slot, bool save)> onSaveLoadSlot;
+        // Sound playback: kind = "bgm" | "se" | "voice", slot = script slot name,
+        // archive = archive returned by getSoundArcFileName (may be empty), file = member name
+        std::function<void(const std::string &kind, const std::string &slot, const std::string &archive,
+                           const std::string &file, int volume, bool loop)>
+            onSoundPlay;
+        std::function<void(const std::string &kind, const std::string &slot)> onSoundStop;
+        std::function<std::string(int)> onSelectText;
+        std::function<void(const std::string &)> onOpenUrl;
+        // Shared game variables / flags (VM bridge)
+        std::function<double(int)> onGetVariable;
+        std::function<void(int, double)> onSetVariable;
+        std::function<bool(int)> onGetFlag;
+        std::function<void(int, bool)> onSetFlag;
+        std::function<void()> onRequestTitleResume;
+    };
+
+    LuaUI();
+    ~LuaUI();
+
+    bool init(ResourceManager &res, const std::string &gameDir, const std::string &dataDir,
+              SDL_Renderer *ren, const Callbacks &cb);
+    void shutdown();
+
+    void update(double dt);
+    void render();
+
+    // Input; coordinates in 1920x1080 logical space. Returns true if consumed.
+    bool onMouseMove(int x, int y);
+    bool onMouseDown(int x, int y, int button);
+    bool onMouseUp(int x, int y, int button);
+    bool onMouseWheel(int delta);
+    bool onKey(int keycode, bool down);
+
+    // Script entry points
+    bool hasFunction(const char *name) const;
+    bool callVoid(const char *name);
+    bool callInt(const char *name, int a);
+    bool callIntInt(const char *name, int a, int b);
+    bool callString(const char *name, const std::string &a);
+    bool callStringInt(const char *name, const std::string &a, int b);
+    // Call name(string, int) and capture its Lua return value (if boolean).
+    bool callStringIntRet(const char *name, const std::string &a, int b, bool &isBool, bool &ret);
+    bool callBool(const char *name, bool v);
+    bool getGlobalBool(const char *name) const;
+
+    // VM bridge for the script message window
+    void setGameState(int id, bool v);
+    bool getGameState(int id) const;
+    // Feed the current speaker / dialogue text into the script's Txt01/Name01 layers.
+    void setMessageText(const std::string &name, const std::string &body);
+    // True if the script created the "system" message window layers.
+    bool hasMessageWindow() const;
+    // Mirror VM message visibility into LUA_STATE_MSGOPEN / MSGHIDE.
+    void setMessageOpen(bool open);
+    void setMessageHidden(bool hidden);
+    // Append a displayed message to the backlog (messageLog / LogText01).
+    void appendLog(const std::string &name, const std::string &text);
+
+    const std::string &lastError() const;
+    bool ok() const;
+    void setLog(bool v);
+
+    void setFlag(int id, bool v);
+    bool getFlag(int id) const;
+    void setVariable(int id, double v);
+    double getVariable(int id) const;
+    void setStringVar(int id, const std::string &s);
+    std::string getStringVar(int id) const;
+    // Lua lua_Registry backing map (engine settings such as screenMode)
+    void setRegistryDword(const char *key, int value);
+    void setRegistryDefault(const char *key, int value);
+    bool hasRegistryKey(const char *key) const;
+    // Persist the script's registry DWORD map (config settings / confirm flags)
+    bool loadRegistryFile(const std::string &path);
+    bool saveRegistryFile(const std::string &path);
+    bool flushRegistryFile(const std::string &path);
+    // Drop open config/confirm menus in the script state (used when the game
+    // returns to the title screen while a modal menu is still open).
+    void dropModalMenus();
+
+    // True while any script layer set exists (title / gallery / menus ...).
+    bool hasLayers() const;
+    bool hasLayerSet(const char *name) const;
+    // Print a summary of all layer sets to the log (debugging aid).
+    void dumpState();
+    // Re-apply the config screen's active tab highlight for the page that is
+    // currently displayed (works around the script's stale-beforePage call,
+    // mirroring the original engine's post-save updateNewIconC callback).
+    void syncConfigTabs();
+
+private:
+    LuaUIImpl *d_ = nullptr;
+};
