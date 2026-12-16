@@ -867,6 +867,17 @@ bool Host::init()
             // restore persisted script settings (confirm-dialog flags, text/auto
             // speed, boolean toggles written by finalizeLegacyGame)
             luaUi_.loadRegistryFile(registryPath());
+            // One-time repair: data dirs written by older builds could end up
+            // with every confirmation-dialog "don't ask again" flag set
+            // (InfoDisableFlag1..9 = 1), which silently suppresses the
+            // overwrite/load/quit confirmation prompts.  Reset them once so the
+            // overwrite confirmation works again; afterwards the dialog's
+            // checkbox can set individual flags and they persist normally.
+            if (luaUi_.getRegistryDword("InfoDisableFlagReset", 0) < 1) {
+                for (int i = 1; i <= 9; ++i)
+                    luaUi_.setRegistryDword(("InfoDisableFlag" + std::to_string(i)).c_str(), 0);
+                luaUi_.setRegistryDword("InfoDisableFlagReset", 1);
+            }
             // script convention: screenMode 0 = fullscreen, 1 = windowed
             luaUi_.setRegistryDword("screenMode", cfg_.fullscreen ? 0 : 1);
             // original game default: the message-window toolbar stays tucked

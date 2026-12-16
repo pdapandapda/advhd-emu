@@ -1020,6 +1020,17 @@ static int ll_insertThumbnailLayer(lua_State *L)
     LayerSet *s = G->ensureSet(setName);
     Layer *l = G->addLayer(s, key);
     l->type = LAYER_STD;
+    // Save thumbnails are overwritten in place (<dataDir>/savedata/SaveNNN.png);
+    // drop any cached texture for this path so a refreshed page shows the new
+    // picture immediately instead of the previous save's thumbnail.
+    {
+        std::string fkey = std::string("file#") + (path ? path : "");
+        auto it = G->texCache.find(fkey);
+        if (it != G->texCache.end()) {
+            if (it->second) SDL_DestroyTexture(it->second);
+            G->texCache.erase(it);
+        }
+    }
     SDL_Surface *surf = path[0] ? IMG_Load(path) : nullptr;
     int iw = 0, ih = 0;
     if (surf) { iw = surf->w; ih = surf->h; SDL_FreeSurface(surf); }
