@@ -356,6 +356,8 @@ private:
     void notifyScreenChanged();
     int latestExistingSlot(int base, int count) const;
     bool capturingShot_ = false;
+    bool luaPrevHopup_ = false;
+    bool luaPrevHopupInit_ = false;
     bool pendingStopSkip_ = false;
     bool pendingDataUpdate_ = false;
     std::string registryPath() const { return pathJoin(dataDir_, "lua_registry.txt"); }
@@ -3689,7 +3691,16 @@ int Host::run()
             {
                 bool curSkip = luaUi_.getGameState(12);
                 bool curAuto = luaUi_.getGameState(8);
-                if (curSkip != luaPrevSkip_ || curAuto != luaPrevAuto_) {
+                // The toolbar lock button (KEYOPEN/KEYCLOSE) only flips the
+                // script's g_MswMenuHopup flag; the native engine refreshes
+                // button states (enabling the other lock button / hit layer)
+                // after the setting changes.  Without this the lock could only
+                // ever be engaged, never released.
+                bool curHopup = luaUi_.getGlobalBool("g_MswMenuHopup");
+                bool hopupChanged = false;
+                if (!luaPrevHopupInit_) { luaPrevHopupInit_ = true; luaPrevHopup_ = curHopup; }
+                else if (curHopup != luaPrevHopup_) { luaPrevHopup_ = curHopup; hopupChanged = true; }
+                if (curSkip != luaPrevSkip_ || curAuto != luaPrevAuto_ || hopupChanged) {
                     luaPrevSkip_ = curSkip;
                     luaPrevAuto_ = curAuto;
                     if (luaUi_.hasMessageWindow()) {
