@@ -671,8 +671,14 @@ void Game::dispatch(const Instr &in)
     }
     case 0x39: {   // DisplayCharacterImage: select PNA sublayers for a layer
         auto it = layerIndex_.find(in.s1);
-        if (it != layerIndex_.end()) {
+        if (it != layerIndex_.end() && in.b[0] != 0) {
+            // b[0]==2 carries the complete visible part set (body + face parts)
+            // and replaces the previous selection; expression changes reuse the
+            // same layer without a new SetGraphic.  b[0]==0 is the secondary
+            // eye/blink pair emitted right after it and must not be composited
+            // on top of the face.
             LayerState &L = layers_[it->second];
+            L.frames.clear();
             for (uint16_t id : in.frames) {
                 if (std::find(L.frames.begin(), L.frames.end(), id) == L.frames.end())
                     L.frames.push_back(id);
