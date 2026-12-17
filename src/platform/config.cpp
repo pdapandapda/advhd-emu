@@ -64,6 +64,18 @@ std::string resolveDataDir(const std::string &gameDir, const std::string &overri
         ensureDir(overrideDir + "/savedata");
         return overrideDir;
     }
+    // Default: keep saves/config inside the game folder (the original engine
+    // layout: <gameDir>/savedata/SaveNNN.dat ...), so each game is portable
+    // and stores its saves alongside the game files.  Fall back to the XDG
+    // data directory only when the game folder is not writable.
+    {
+        std::string dir = gameDir;
+        while (!dir.empty() && dir.back() == '/') dir.pop_back();
+        if (!dir.empty() && ensureDir(dir) && ensureDir(dir + "/savedata")) {
+            ensureDir(dir + "/saves");
+            return dir;
+        }
+    }
     std::string base;
     const char *xdg = getenv("XDG_DATA_HOME");
     if (xdg && *xdg) {
