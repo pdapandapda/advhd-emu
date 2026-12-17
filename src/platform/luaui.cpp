@@ -1863,11 +1863,11 @@ void LuaUIImpl::renderLayerSet(LayerSet *s)
             if (l->parent.empty()) l->color.a = saved;
         }
     };
-    for (auto &lp : s->layers)
-        if (!lp->isThumbnail) drawOne(lp.get());
-    // Save thumbnails must stay above the slot card frame PNA loaded after them.
-    for (auto &lp : s->layers)
-        if (lp->isThumbnail) drawOne(lp.get());
+    // Draw in layer order (later layers on top); the save/load scripts order
+    // thumbnails, slot card PNA and overlay PNA (NEW badge / delete buttons)
+    // explicitly via insertThumbnailLayer / forwardLayerOrder, so no special
+    // casing by layer type.
+    for (auto &lp : s->layers) drawOne(lp.get());
 }
 
 static bool effectProgress(const Effect &e, double now, float &t)
