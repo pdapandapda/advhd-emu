@@ -1890,6 +1890,14 @@ void Host::onPrimaryClick()
         return;
     }
     RunState st = game_.state();
+    // Clicking (or pressing advance) while the script's auto mode is active
+    // cancels auto mode, matching the native engine; the click that stops auto
+    // must not also advance the message.
+    if (luaReady_ && luaUi_.getGameState(8) && // LUA_STATE_MSGAUTO
+        (st == RunState::WaitingMessage || st == RunState::WaitingTimer)) {
+        luaUi_.setGameState(8, false);
+        return;
+    }
     if (st == RunState::TitleMenu) {
         onTitleClick();
         return;

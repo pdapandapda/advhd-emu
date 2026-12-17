@@ -902,8 +902,12 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
     // Candidate 1: the chunk already in the target 64-bit/UTF-16 layout
     // (AdvHD 2.1).  Candidate 2: older single-byte-string chunk transcoded to
     // UTF-16LE (GBK/Shift-JIS decoded) with jump offsets remapped.
+    // decodeWs2Enc fills a fresh Script, so preserve the caller-assigned name
+    // (used for save frames and NextFile bookkeeping).
+    const std::string keepName = out.name;
     auto tryDirect = [&]() -> bool {
         Script sc;
+        sc.name = keepName;
         std::string e;
         bool ok = decodeWs2Enc(raw, sc, e, utf16);
         if (ok && e.empty()) {
@@ -920,6 +924,7 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
         Ws2ByteTranscoder tc(raw);
         if (!tc.run()) return false;
         Script sc;
+        sc.name = keepName;
         std::string e;
         bool ok = decodeWs2Enc(tc.out, sc, e, true);
         if (!ok || !e.empty()) return false;
