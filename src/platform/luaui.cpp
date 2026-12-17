@@ -2669,10 +2669,11 @@ static int cf_FindNewData(lua_State *L)
             return 2;
         }
     }
-    // No data: return index 1 (not 0) so the script's page calculation
-    // floor((idx - 1) / 10) + 1 yields page 1 instead of page 0.
+    // No data: return an invalid type (-1) so newer scripts that draw a NEW
+    // badge when type >= 0 don't mark slot 1 on an empty save page.  Page
+    // selection falls back to the script's default page.
+    lua_pushinteger(L, -1);
     lua_pushinteger(L, 0);
-    lua_pushinteger(L, 1);
     return 2;
 }
 
@@ -3970,6 +3971,21 @@ bool LuaUI::callVoid(const char *name)
     lua_getglobal(d_->L, name);
     if (!lua_isfunction(d_->L, -1)) { lua_pop(d_->L, 1); return false; }
     if (lua_pcall(d_->L, 0, 0, 0) != LUA_OK) { d_->setErr(name); return false; }
+    return true;
+}
+bool LuaUI::callMenuWindowMethod(const char *method)
+{
+    // g_MenuMsgWin:<method>() — native-hook style calls on the script's
+    // message-window object (e.g. resetSkipIcon / resetAutoIcon).
+    if (!d_ || !d_->L || !method) return false;
+    int top = lua_gettop(d_->L);
+    lua_getglobal(d_->L, "g_MenuMsgWin");
+    if (!lua_istable(d_->L, -1)) { lua_settop(d_->L, top); return false; }
+    lua_getfield(d_->L, -1, method);
+    if (!lua_isfunction(d_->L, -1)) { lua_settop(d_->L, top); return false; }
+    lua_pushvalue(d_->L, -2);
+    if (lua_pcall(d_->L, 1, 0, 0) != LUA_OK) { d_->setErr(method); lua_settop(d_->L, top); return false; }
+    lua_settop(d_->L, top);
     return true;
 }
 bool LuaUI::callInt(const char *name, int a)

@@ -980,18 +980,16 @@ bool Host::init()
             // (newer scripts read "screenMode", older AdvHD reads "ScreenMode")
             luaUi_.setRegistryDword("screenMode", cfg_.fullscreen ? 0 : 1);
             luaUi_.setRegistryDword("ScreenMode", cfg_.fullscreen ? 0 : 1);
-            // original game default: the message-window toolbar stays tucked
-            // below the bottom edge and slides up when the cursor approaches it
-            // (script's own g_MswMenuHopup / HopOne behaviour).
-            // v2: data dirs created by older builds persisted MswMenuHopup=0
-            // (pinned toolbar); reset once to the responsive default.  After
-            // that the toolbar lock button (events 15/16) may toggle it again
-            // and its saved choice is preserved (marker stays at 2).
-            if (luaUi_.getRegistryDword("MswMenuHopupDefault", 0) < 2) {
-                luaUi_.setRegistryDword("MswMenuHopup", 1);
-                luaUi_.setRegistryDword("MswMenuHopupDefault", 2);
-            } else {
-                luaUi_.setRegistryDefault("MswMenuHopup", 1);
+            // Script default (fresh registry: key absent -> g_MswMenuHopup =
+            // false): the message-window toolbar is pinned at the bottom and
+            // the close button stays fixed with the window.  Earlier builds
+            // forced the hop-up (auto-hide) mode as default, which made the
+            // whole MsgMenu01 layer (toolbar + close button) slide together
+            // and tucked the toolbar off-screen.
+            luaUi_.setRegistryDefault("MswMenuHopup", 0);
+            if (luaUi_.getRegistryDword("MswMenuHopupDefault", 0) < 3) {
+                luaUi_.setRegistryDword("MswMenuHopup", 0);
+                luaUi_.setRegistryDword("MswMenuHopupDefault", 3);
             }
             // wide-screen (aspect) mode is persisted in the Lua registry
             // (newer scripts use "zoomMode", older AdvHD uses "KeepAspectRatio")
@@ -4026,6 +4024,19 @@ int Host::run()
                 if (!luaPrevHopupInit_) { luaPrevHopupInit_ = true; luaPrevHopup_ = curHopup; }
                 else if (curHopup != luaPrevHopup_) { luaPrevHopup_ = curHopup; hopupChanged = true; }
                 if (curSkip != luaPrevSkip_ || curAuto != luaPrevAuto_ || hopupChanged) {
+                    // When skip/auto ends the script hides its indicator layer
+                    // and leaves buttonEffect.effect_skip/effect_auto set until
+                    // the native engine calls these reset hooks; without them
+                    // GetMenuMouseEnable stays false and the whole toolbar stops
+                    // reacting to hover/clicks.
+                    if (luaPrevSkip_ && !curSkip) {
+                        luaUi_.callMenuWindowMethod("resetSkipIcon");
+                        if (!luaUi_.ok()) logf("lua", "resetSkipIcon error: %s", luaUi_.lastError().c_str());
+                    }
+                    if (luaPrevAuto_ && !curAuto) {
+                        luaUi_.callMenuWindowMethod("resetAutoIcon");
+                        if (!luaUi_.ok()) logf("lua", "resetAutoIcon error: %s", luaUi_.lastError().c_str());
+                    }
                     luaPrevSkip_ = curSkip;
                     luaPrevAuto_ = curAuto;
                     if (luaUi_.hasMessageWindow()) {

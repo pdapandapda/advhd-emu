@@ -64,6 +64,7 @@ public:
     // Script entry points
     bool hasFunction(const char *name) const;
     bool callVoid(const char *name);
+    bool callMenuWindowMethod(const char *method);
     bool callInt(const char *name, int a);
     bool callIntInt(const char *name, int a, int b);
     bool callString(const char *name, const std::string &a);
