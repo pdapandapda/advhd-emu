@@ -986,6 +986,10 @@ bool Host::init()
             luaSelectAvail_ = fileExists(selectSavePath(dataDir_));
             luaUi_.setGameState(5, luaSelectAvail_); // LUA_STATE_ENABLESELECTLOAD
             selectDataDirty_ = false;
+            // Newer script suites require the native version-check hook to run
+            // first (sets g_checkInit=true); otherwise initLegacyGame returns
+            // early without creating g_mixer / loading fonts etc.
+            if (luaUi_.hasFunction("checkInitVersion")) luaUi_.callVoid("checkInitVersion");
             bool a = luaUi_.callString("initLegacyGame", "config");
             bool b = luaUi_.callVoid("initSystemScreen");
             bool c = luaUi_.callVoid("changeLanguage");

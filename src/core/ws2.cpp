@@ -2,6 +2,8 @@
 #include "util.h"
 
 #include <cstring>
+#include <cerrno>
+#include <iconv.h>
 #include <stdexcept>
 
 namespace {
@@ -94,7 +96,397 @@ struct Reader {
 
 } // namespace
 
-bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, bool utf16)
+
+// ---------------------------------------------------------------------------
+// Older AdvHD builds (e.g. SLEEPLESS Nocturne) store WS2 strings as
+// single-byte C strings (Shift-JIS or a GBK Chinese patch) and use slightly
+// different record padding than the UTF-16LE AdvHD 2.1 scripts.  The argument
+// layout is described by the same per-opcode signature table; we transcode
+// single-byte chunks into the equivalent UTF-16LE chunk so the regular decoder
+// (and the VM) can process them unchanged.
+// ---------------------------------------------------------------------------
+namespace {
+struct Ws2Sig { unsigned char op; const char *codes; };
+static const Ws2Sig kWs2Sigs[] = {
+    {0x00, ""},
+    {0x01, "01544"},
+    {0x02, "4"},
+    {0x04, "A8"},
+    {0x05, ""},
+    {0x06, "4"},
+    {0x07, "A8"},
+    {0x08, "0"},
+    {0x09, "015"},
+    {0x0a, "15"},
+    {0x0b, "10"},
+    {0x0c, "1071"},
+    {0x0d, "115"},
+    {0x0e, "110"},
+    {0x0f, "0"},
+    {0x11, "6805"},
+    {0x12, "680A8"},
+    {0x13, ""},
+    {0x14, "468680"},
+    {0x15, "680"},
+    {0x16, "00"},
+    {0x17, ""},
+    {0x18, "068"},
+    {0x19, ""},
+    {0x1a, "68"},
+    {0x1b, "0"},
+    {0x1c, "686810"},
+    {0x1d, "1"},
+    {0x1e, "68A8551105"},
+    {0x1f, "685"},
+    {0x20, "6851"},
+    {0x21, "68111"},
+    {0x22, "680"},
+    {0x28, "68A8551101105"},
+    {0x29, "685"},
+    {0x2a, "6851"},
+    {0x2b, "68"},
+    {0x2c, "68"},
+    {0x2d, "680"},
+    {0x2e, ""},
+    {0x2f, "6815"},
+    {0x30, "685"},
+    {0x32, "A8"},
+    {0x33, "68A800"},
+    {0x34, "68A800"},
+    {0x35, "68A8000"},
+    {0x36, "68555555500"},
+    {0x37, "68"},
+    {0x38, "680"},
+    {0x39, "680071"},
+    {0x3a, "6800"},
+    {0x3b, "686811155555555"},
+    {0x3c, "68"},
+    {0x3d, "1"},
+    {0x3e, ""},
+    {0x3f, "76"},
+    {0x40, "68A80"},
+    {0x41, "680"},
+    {0x42, "681"},
+    {0x43, "68"},
+    {0x44, "68680"},
+    {0x45, "6815555"},
+    {0x46, "68105555"},
+    {0x47, "68681005555515"},
+    {0x48, "6868100A8"},
+    {0x49, "6868A8"},
+    {0x4a, "6868"},
+    {0x4b, "68115555"},
+    {0x4c, "681105555"},
+    {0x4d, "686811005555515"},
+    {0x4e, "68681100A8"},
+    {0x4f, "68681A8"},
+    {0x50, "68681"},
+    {0x51, "6868150"},
+    {0x52, "68685150A8"},
+    {0x53, "6868"},
+    {0x54, "6868A8"},
+    {0x55, "6868"},
+    {0x56, "680155555555555055550168168A85"},
+    {0x57, "681"},
+    {0x58, "6868"},
+    {0x59, "68681"},
+    {0x5a, "6871"},
+    {0x5b, "6810"},
+    {0x5c, "68"},
+    {0x5d, "68680"},
+    {0x5e, "6855"},
+    {0x5f, "A8"},
+    {0x60, "1111"},
+    {0x61, "05555"},
+    {0x62, "68"},
+    {0x63, "680"},
+    {0x64, "0"},
+    {0x65, "10550A8"},
+    {0x66, "A8"},
+    {0x67, "001555550"},
+    {0x68, "0"},
+    {0x69, "68005555515"},
+    {0x6a, "68100A8"},
+    {0x6b, "6868"},
+    {0x6c, "6855"},
+    {0x6d, "6855000"},
+    {0x6e, "9868"},
+    {0x6f, "98"},
+    {0x70, "981"},
+    {0x71, ""},
+    {0x72, "981198"},
+    {0x73, "98981"},
+    {0x74, "9898"},
+    {0x75, "9868"},
+    {0x78, "68A8000"},
+    {0x79, "68685"},
+    {0x7a, "68A8500A8"},
+    {0x7b, "68A8"},
+    {0x7c, "68685"},
+    {0x7d, "685"},
+    {0x7e, "68"},
+    {0x7f, "6855555"},
+    {0x80, "68"},
+    {0x81, "680A8550"},
+    {0x82, "68A85"},
+    {0x83, "686855"},
+    {0x84, "686868515"},
+    {0x85, "686805"},
+    {0x86, "68555"},
+    {0x87, "685"},
+    {0x88, "686868515"},
+    {0x89, "6855"},
+    {0x8a, "6868000"},
+    {0x8c, "68A8680068A8"},
+    {0x8d, "46868001A8"},
+    {0x8e, "46868001A8"},
+    {0x8f, "68A8"},
+    {0x90, "68"},
+    {0x91, ""},
+    {0x96, "15555"},
+    {0x97, "105555"},
+    {0x98, "681005555515"},
+    {0x99, "68100A8"},
+    {0x9a, ""},
+    {0x9b, "68"},
+    {0x9c, "68A8"},
+    {0x9d, "68"},
+    {0x9e, "680"},
+    {0x9f, "680"},
+    {0xa0, "5555"},
+    {0xa1, ""},
+    {0xa5, "6855A8A8500"},
+    {0xa6, "6811005555515"},
+    {0xa7, "681100A8"},
+    {0xa8, "686811005555515"},
+    {0xa9, "68681100A8"},
+    {0xaa, "1005555515"},
+    {0xab, "100"},
+    {0xac, ""},
+    {0xad, "1"},
+    {0xae, "681"},
+    {0xaf, "115555"},
+    {0xb0, "68115555"},
+    {0xb4, "68A800"},
+    {0xb5, "68680055500A8"},
+    {0xb6, "685"},
+    {0xb7, "685"},
+    {0xb8, "68"},
+    {0xb9, "6868"},
+    {0xba, "686868"},
+    {0xbb, "680"},
+    {0xbe, "68A800"},
+    {0xbf, "6868"},
+    {0xc0, "68680000A8"},
+    {0xc1, "68"},
+    {0xc2, "686811000"},
+    {0xc3, "681168"},
+    {0xc8, ""},
+    {0xc9, "68681111"},
+    {0xca, "6868"},
+    {0xcb, "6800"},
+    {0xcc, ""},
+    {0xcd, "686868686850"},
+    {0xce, "0"},
+    {0xcf, "68685"},
+    {0xd0, "681"},
+    {0xd1, "681"},
+    {0xd2, "68"},
+    {0xd3, "68"},
+    {0xd4, "A811"},
+    {0xd5, "685"},
+    {0xd6, "68A8"},
+    {0xdc, "68A8005550"},
+    {0xdd, "68555050A8"},
+    {0xde, "681555050A8"},
+    {0xdf, "68"},
+    {0xe0, "681"},
+    {0xe6, "44"},
+    {0xe7, ""},
+    {0xe8, ""},
+    {0xe9, "0"},
+    {0xf0, "0"},
+    {0xf8, ""},
+    {0xf9, "0A8"},
+    {0xfa, ""},
+    {0xfb, "0"},
+    {0xfc, "1"},
+    {0xfd, ""},
+    {0xfe, "68"},
+};
+
+static int detectSingleByteEncoding(const std::vector<uint8_t> &d)
+{
+    // 2 = Shift-JIS (CP932), 1 = GBK/GB18030
+    long sjisKana = 0, gbkCjk = 0;
+    for (size_t i = 0; i + 1 < d.size(); ++i) {
+        uint8_t a = d[i], b = d[i + 1];
+        if ((a == 0x82 && b >= 0xA0 && b <= 0xF1) || (a == 0x83 && b >= 0x40 && b <= 0x96)) ++sjisKana;
+        if (a >= 0xB0 && a <= 0xF7 && b >= 0xA1 && b <= 0xFE) ++gbkCjk;
+    }
+    if (sjisKana >= 3 && sjisKana * 3 > gbkCjk) return 2;
+    return 1;
+}
+
+static bool iconvToUtf16(const std::string &raw, int enc, std::string &out)
+{
+    if (raw.empty()) { out.clear(); return true; }
+    iconv_t cd = iconv_open("UTF-16LE", enc == 2 ? "CP932" : "GB18030");
+    if (cd == (iconv_t)-1) return false;
+    std::vector<char> buf(raw.size() * 4 + 16);
+    char *inp = const_cast<char *>(raw.data());
+    size_t inLeft = raw.size();
+    char *outp = buf.data();
+    size_t outLeft = buf.size();
+    size_t rc = iconv(cd, &inp, &inLeft, &outp, &outLeft);
+    iconv_close(cd);
+    if (rc == (size_t)-1 || inLeft != 0) return false;
+    out.assign(buf.data(), buf.size() - outLeft);
+    return true;
+}
+
+struct Ws2ByteTranscoder {
+    const std::vector<uint8_t> &in;
+    std::vector<uint8_t> out;
+    std::vector<uint32_t> origOffsets; // original single-byte offset of each emitted instruction
+    size_t p = 0;
+    int enc = 1; // 1 GBK, 2 Shift-JIS
+    bool ok = true;
+    explicit Ws2ByteTranscoder(const std::vector<uint8_t> &src) : in(src)
+    {
+        // skip a possible leading zero padding byte when sniffing encoding
+        size_t q = 0;
+        while (q < in.size() && in[q] == 0) ++q;
+        std::vector<uint8_t> sample(in.begin() + q, in.end());
+        enc = detectSingleByteEncoding(sample);
+    }
+    void copyRaw(size_t n)
+    {
+        if (p + n > in.size()) { ok = false; return; }
+        out.insert(out.end(), in.begin() + p, in.begin() + p + n);
+        p += n;
+    }
+    uint8_t takeByte()
+    {
+        if (p >= in.size()) { ok = false; return 0; }
+        uint8_t b = in[p++];
+        out.push_back(b);
+        return b;
+    }
+    const char *signature(unsigned char op) const
+    {
+        for (auto &e : kWs2Sigs) if (e.op == op) return e.codes;
+        return nullptr;
+    }
+    void convertString()
+    {
+        if (!ok) return;
+        size_t start = p;
+        while (p < in.size() && in[p] != 0) ++p;
+        if (p >= in.size()) { ok = false; return; }
+        std::string raw((const char *)&in[start], p - start);
+        ++p;
+        std::string u16;
+        bool conv = iconvToUtf16(raw, enc, u16);
+        if (!conv && enc == 1) conv = iconvToUtf16(raw, 2, u16);
+        else if (!conv && enc == 2) conv = iconvToUtf16(raw, 1, u16);
+        if (!conv) {
+            // last resort: widen bytes 1:1 (Latin-1)
+            u16.clear();
+            for (unsigned char c : raw) { u16.push_back((char)c); u16.push_back(0); }
+        }
+        out.insert(out.end(), u16.begin(), u16.end());
+        out.push_back(0);
+        out.push_back(0);
+    }
+    void convertValue(int tc)
+    {
+        if (!ok) return;
+        switch (tc) {
+        case 0: copyRaw(1); break;
+        case 1: case 2: copyRaw(2); break;
+        case 3: case 4: case 5: copyRaw(4); break;
+        case 6: case 9: case 10: convertString(); break;
+        case 8: break; // alignment marker, no bytes
+        default: ok = false; break;
+        }
+    }
+    bool run()
+    {
+        while (p < in.size() && in[p] == 0) ++p; // leading zero padding
+        while (p < in.size() && ok) {
+            uint8_t op = in[p];
+            origOffsets.push_back((uint32_t)p);
+            if (op == 0x17) {
+                // legacy two-byte marker: 0x17 followed by 0x71 (no-op)
+                out.push_back(op);
+                ++p;
+                copyRaw(1);
+                continue;
+            }
+            out.push_back(op);
+            ++p;
+            if (op == 0xFF) {
+                // trailing 8 parameter bytes
+                copyRaw(std::min<size_t>(8, in.size() - p));
+                p = in.size();
+                break;
+            }
+            if (op == 0x01) { // Condition: operands depend on mode
+                if (p >= in.size()) { ok = false; break; }
+                uint8_t mode = in[p];
+                out.push_back(mode);
+                ++p;
+                bool hasOperands = (mode == 2 || mode == 128 || mode == 129 || mode == 130 || mode == 192);
+                if (!hasOperands && mode == 3 && p < in.size()) {
+                    uint8_t nx = in[p];
+                    if (nx == 50 || nx == 51 || nx == 125 || nx == 127 || nx == 128) hasOperands = true;
+                }
+                if (hasOperands) copyRaw(14);
+                continue;
+            }
+            if (op == 0x0F) { // ShowChoice
+                if (p >= in.size()) { ok = false; break; }
+                uint8_t n = in[p];
+                out.push_back(n);
+                ++p;
+                for (int i = 0; i < n && ok; ++i) {
+                    copyRaw(2);           // id
+                    convertString();      // text
+                    if (p + 4 > in.size()) { ok = false; break; }
+                    copyRaw(4);           // op bytes, op[3] is jump op
+                    uint8_t opJump = in[p - 1];
+                    if (opJump == 6) copyRaw(4);
+                    else if (opJump == 7) convertString();
+                    else { ok = false; break; }
+                }
+                continue;
+            }
+            const char *sig = signature(op);
+            if (!sig) { ok = false; break; }
+            int i = 0;
+            while (sig[i] && ok) {
+                int tc = (sig[i] >= 'A') ? (sig[i] - 'A' + 10) : (sig[i] - '0');
+                if (tc == 7) {
+                    if (p >= in.size()) { ok = false; break; }
+                    uint8_t n = in[p];
+                    out.push_back(n);
+                    ++p;
+                    int elem = (sig[i + 1] >= 'A') ? (sig[i + 1] - 'A' + 10) : (sig[i + 1] - '0');
+                    for (int k = 0; k < n && ok; ++k) convertValue(elem);
+                    i += 2;
+                    continue;
+                }
+                convertValue(tc);
+                ++i;
+            }
+        }
+        return ok && !out.empty();
+    }
+};
+} // namespace
+
+static bool decodeWs2Enc(const std::vector<uint8_t> &raw, Script &out, std::string &err, bool utf16)
 {
     out.code.clear();
     out.offToIndex.clear();
@@ -198,10 +590,12 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
                 break;
             case 0x12:
                 in.s1 = r.cstr();
-                r.bytes(in.b, 3);
+                in.b[0] = r.u8();
+                in.s2 = r.cstr(); // secondary timer name (usually empty)
                 break;
             case 0x13:
-                r.skip(9);
+            case 0x00:
+            case 0x71:
                 break;
             case 0x14:
                 in.u1 = r.u32();
@@ -261,6 +655,11 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
                 r.bytes(in.b, 2);
                 break;
             case 0x33:
+                // SetBackground: two strings + two flag bytes (AdvHD 2.1 layout)
+                in.s1 = r.cstr();
+                in.s2 = r.cstr();
+                r.bytes(in.b, 2);
+                break;
             case 0x4A:
             case 0x53:
             case 0x58:
@@ -354,7 +753,11 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
             case 0x48:
                 in.s1 = r.cstr();
                 in.s2 = r.cstr();
-                r.bytes(in.b, 6);
+                in.b[0] = r.u8();
+                in.b[1] = r.u8();
+                in.b[2] = r.u8();
+                in.b[3] = r.u8();
+                in.s3 = r.cstr();
                 break;
             case 0x51:
                 in.s1 = r.cstr();
@@ -390,7 +793,8 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
                 r.bytes(in.b, 3);
                 in.f1 = r.f32();
                 in.f2 = r.f32();
-                r.bytes(in.b + 3, 3);
+                in.b[3] = r.u8();
+                in.s3 = r.cstr();
                 break;
             case 0x67:
                 r.bytes(in.b, 4);
@@ -465,6 +869,83 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
         return out.code.empty() ? false : true;
     }
     return true;
+}
+
+static bool looksLikeUtf16Chunk(const std::vector<uint8_t> &raw)
+{
+    // AdvHD 2.1 WS2 strings are UTF-16LE: ASCII text shows up as
+    // [printable, 0x00] pairs.  Older single-byte chunks (Shift-JIS/GBK) lack
+    // those long alternating runs.
+    int maxRun = 0;
+    double bestRatio = 0.0;
+    for (int start = 0; start < 2 && start + 1 < (int)raw.size(); ++start) {
+        int cur = 0, pairs = 0;
+        for (int i = start; i + 1 < (int)raw.size();) {
+            if (raw[i] >= 0x20 && raw[i] < 0x7f && raw[i + 1] == 0) {
+                ++cur;
+                ++pairs;
+                if (cur > maxRun) maxRun = cur;
+                i += 2;
+            } else {
+                cur = 0;
+                ++i;
+            }
+        }
+        double ratio = raw.empty() ? 0.0 : (double)pairs / (double)raw.size();
+        if (ratio > bestRatio) bestRatio = ratio;
+    }
+    return maxRun >= 4 || bestRatio >= 0.18;
+}
+
+bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, bool utf16)
+{
+    // Candidate 1: the chunk already in the target 64-bit/UTF-16 layout
+    // (AdvHD 2.1).  Candidate 2: older single-byte-string chunk transcoded to
+    // UTF-16LE (GBK/Shift-JIS decoded) with jump offsets remapped.
+    auto tryDirect = [&]() -> bool {
+        Script sc;
+        std::string e;
+        bool ok = decodeWs2Enc(raw, sc, e, utf16);
+        if (ok && e.empty()) {
+            out = std::move(sc);
+            err.clear();
+            return true;
+        }
+        // keep partial result for diagnostics
+        out = std::move(sc);
+        err = e;
+        return false;
+    };
+    auto tryTranscoded = [&]() -> bool {
+        Ws2ByteTranscoder tc(raw);
+        if (!tc.run()) return false;
+        Script sc;
+        std::string e;
+        bool ok = decodeWs2Enc(tc.out, sc, e, true);
+        if (!ok || !e.empty()) return false;
+        if (sc.code.size() == tc.origOffsets.size()) {
+            // Jump pointers are byte offsets into the original single-byte
+            // stream; remap instruction offsets back to those originals.
+            sc.offToIndex.clear();
+            for (size_t i = 0; i < sc.code.size(); ++i) {
+                sc.code[i].off = tc.origOffsets[i];
+                sc.offToIndex[sc.code[i].off] = i;
+            }
+        }
+        out = std::move(sc);
+        err.clear();
+        return true;
+    };
+
+    bool preferUtf16 = utf16 && looksLikeUtf16Chunk(raw);
+    if (preferUtf16) {
+        if (tryDirect()) return true;
+        if (tryTranscoded()) return true;
+    } else {
+        if (tryTranscoded()) return true;
+        if (tryDirect()) return true;
+    }
+    return !out.code.empty();
 }
 
 std::string disasmInstr(const Instr &in)

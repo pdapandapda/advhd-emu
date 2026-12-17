@@ -2359,6 +2359,15 @@ static int cf_GetGameSpeed(lua_State *L)
     lua_pushnumber(L, 1.0);
     return 1;
 }
+static int cf_MyConvPassthrough(lua_State *L)
+{
+    // The script strings are already Unicode; keep the input unchanged.
+    size_t n = 0;
+    const char *s = luaL_tolstring(L, 1, &n);
+    if (s) lua_pushlstring(L, s, n);
+    else lua_pushliteral(L, "");
+    return 1;
+}
 static int cf_Request(lua_State *L)
 {
     int code = optInt(L, 1, 0);
@@ -3015,6 +3024,7 @@ static void registerAPI(lua_State *L)
     setConst(L, "LUA_PARAM_CENTERZ", PARAM_CENTERZ);
     setConst(L, "LUA_EFFECT_POS", EFFECT_POS);
     setConst(L, "LUA_EFFECT_COLOR", EFFECT_COLOR);
+    setConst(L, "LUA_EFFECT_OPACITY", EFFECT_COLOR); // newer SDK name for the alpha/colour fade effect
     setConst(L, "LUA_EFFECT_SCALE", EFFECT_SCALE);
     setConst(L, "LUA_EFFECT_ROTATE", EFFECT_ROTATE);
     setConst(L, "LUA_TRANSITION_NORMAL", TRANS_NORMAL);
@@ -3049,6 +3059,40 @@ static void registerAPI(lua_State *L)
     setConst(L, "LUA_REQUEST_VOICEREPEAT", REQ_VOICEREPEAT);
     setConst(L, "LUA_REQUEST_WINDOWDBYDSIZE", REQ_WINDOWDBYDSIZE);
     setConst(L, "LUA_REQUEST_WINDOWMINIMUMSIZE", REQ_WINDOWMINIMUMSIZE);
+    // Newer AdvHD SDK (e.g. SLEEPLESS Nocturne) calls these LUA_PROCESS_*
+    // and reaches the engine through LegacyGame__lua_NeedProcess instead of
+    // LegacyGame__lua_Request; numeric values are unchanged.
+    struct ReqAlias { const char *name; int value; };
+    static const ReqAlias kProcessAliases[] = {
+        {"LUA_PROCESS_CHANGELANGUAGE", REQ_CHANGELANGUAGE},
+        {"LUA_PROCESS_GAME_PAUSED", REQ_GAME_PAUSED},
+        {"LUA_PROCESS_GAME_UNPAUSED", REQ_GAME_UNPAUSED},
+        {"LUA_PROCESS_RESUMEGAME", REQ_RESUMEGAME},
+        {"LUA_PROCESS_RTSNAP", REQ_RTSNAP},
+        {"LUA_PROCESS_SAVEGAME", REQ_SAVEGAME},
+        {"LUA_PROCESS_LOADGAME", REQ_LOADGAME},
+        {"LUA_PROCESS_QUICKSAVEGAME", REQ_QUICKSAVEGAME},
+        {"LUA_PROCESS_QUICKLOADGAME", REQ_QUICKLOADGAME},
+        {"LUA_PROCESS_TITLE", REQ_TITLE},
+        {"LUA_PROCESS_QUIT", REQ_QUIT},
+        {"LUA_PROCESS_SCREENMODE", REQ_SCREENMODE},
+        {"LUA_PROCESS_UPDATEDATA", REQ_UPDATEDATA},
+        {"LUA_PROCESS_MOUSEMOVE", REQ_MOUSEMOVE},
+        {"LUA_PROCESS_ASPECTMODE", REQ_ASPECTMODE},
+        {"LUA_PROCESS_BACKGAME", REQ_BACKGAME},
+        {"LUA_PROCESS_AUTOLOADGAME", REQ_AUTOLOADGAME},
+        {"LUA_PROCESS_LOG_VOICEPLAY", REQ_LOG_VOICEPLAY},
+        {"LUA_PROCESS_MINIMIZED", REQ_MINIMIZED},
+        {"LUA_PROCESS_SELECTLOADGAME", REQ_SELECTLOADGAME},
+        {"LUA_PROCESS_SELECTSAVEGAME", REQ_SELECTSAVEGAME},
+        {"LUA_PROCESS_UPDATEBGMCUT", REQ_UPDATEBGMCUT},
+        {"LUA_PROCESS_UPDATEBGV", REQ_UPDATEBGV},
+        {"LUA_PROCESS_UPDATEMSGSPEED", REQ_UPDATEMSGSPEED},
+        {"LUA_PROCESS_VOICEREPEAT", REQ_VOICEREPEAT},
+        {"LUA_PROCESS_WINDOWDBYDSIZE", REQ_WINDOWDBYDSIZE},
+        {"LUA_PROCESS_WINDOWMINIMUMSIZE", REQ_WINDOWMINIMUMSIZE},
+    };
+    for (auto &a : kProcessAliases) setConst(L, a.name, a.value);
     setConst(L, "LUA_STATE_DISABLEDATA", ST_DISABLEDATA);
     setConst(L, "LUA_STATE_ENABLELOAD", ST_ENABLELOAD);
     setConst(L, "LUA_STATE_ENABLELOG", ST_ENABLELOG);
@@ -3166,6 +3210,14 @@ static void registerAPI(lua_State *L)
     regFn(L, "LegacyGame__lua_RequestPreview", cf_RequestPreview);
     regFn(L, "LegacyGame__lua_RequestShell", cf_RequestShell);
     regFn(L, "LegacyGame__lua_RequestVolumeUpdate", cf_RequestVolumeUpdate);
+    // Newer SDK aliases (same semantics, renamed entry points)
+    regFn(L, "LegacyGame__lua_NeedProcess", cf_Request);
+    regFn(L, "LegacyGame__lua_NeedInterrupt", cf_RequestInterrupt);
+    regFn(L, "LegacyGame__lua_NeedPreview", cf_RequestPreview);
+    regFn(L, "LegacyGame__lua_NeedShell", cf_RequestShell);
+    regFn(L, "LegacyGame__lua_NeedVolumeUpdate", cf_RequestVolumeUpdate);
+    regFn(L, "MyConv__lua_sjistoutf8", cf_MyConvPassthrough);
+    regFn(L, "MyConv__lua_utf8tosjis", cf_MyConvPassthrough);
     regFn(L, "LegacyGame__lua_SelectItem", cf_SelectItem);
     regFn(L, "LegacyGame__lua_SetLoadProc", cf_SetLoadProc);
     regFn(L, "LegacyGame__lua_SetSaveComment", cf_SetSaveComment);
@@ -3206,9 +3258,125 @@ static void registerAPI(lua_State *L)
     lua_setglobal(L, "OpenFileTest");
 }
 
+// ---------------------------------------------------------------------------
+// 32-bit Lua 5.3 bytecode -> 64-bit Lua 5.3 bytecode converter.
+// Some AdvHD games ship Lua 5.3 chunks compiled on a 32-bit build where
+// sizeof(size_t) == 4.  The only difference in the 5.3 binary format is the
+// header size_t byte and the size_t lengths of long strings (>= 0xFF); all
+// other types (int/Instruction/lua_Integer/lua_Number) are identical.
+// ---------------------------------------------------------------------------
+namespace {
+struct Lua53Chunk32Reader {
+    const std::vector<uint8_t> &in;
+    std::vector<uint8_t> out;
+    size_t p = 0;
+    bool ok = true;
+    explicit Lua53Chunk32Reader(const std::vector<uint8_t> &src) : in(src) {}
+    bool need(size_t n) { if (p + n > in.size()) { ok = false; return false; } return true; }
+    uint8_t u8() { if (!need(1)) return 0; return in[p++]; }
+    uint32_t u32() { if (!need(4)) return 0; uint32_t v = 0; memcpy(&v, &in[p], 4); p += 4; return v; }
+    void emit(const void *d, size_t n) {
+        if (n == 0) return;
+        const uint8_t *b = (const uint8_t *)d;
+        out.insert(out.end(), b, b + n);
+    }
+    void emitU32(uint32_t v) { uint8_t b[4]; memcpy(b, &v, 4); emit(b, 4); }
+    void copy(size_t n) { if (!need(n)) return; emit(&in[p], n); p += n; }
+    void string() {
+        uint8_t sz = u8();
+        if (!ok) return;
+        emit(&sz, 1);
+        if (sz == 0) return; // NULL string
+        size_t len;
+        if (sz == 0xFF) {
+            uint32_t n = u32(); // 32-bit size_t length (includes trailing NUL)
+            if (!ok) return;
+            uint64_t w = (uint64_t)n;
+            emit(&w, 8); // 64-bit size_t length
+            if (n == 0) return;
+            len = (size_t)n - 1;
+        } else {
+            len = (size_t)sz - 1;
+        }
+        copy(len);
+    }
+    void function() {
+        string();            // source
+        copy(8);             // linedefined, lastlinedefined (int)
+        copy(3);             // numparams, is_vararg, maxstacksize
+        uint32_t n = u32();  // code
+        emitU32(n);
+        copy((size_t)n * 4);
+        n = u32();           // constants
+        emitU32(n);
+        for (uint32_t i = 0; i < n && ok; ++i) {
+            uint8_t t = u8();
+            emit(&t, 1);
+            switch (t) {
+            case 0: break;                       // LUA_TNIL
+            case 1: { uint8_t b = u8(); emit(&b, 1); break; } // LUA_TBOOLEAN
+            case 3: copy(8); break;              // LUA_TNUMFLT
+            case 19: copy(8); break;             // LUA_TNUMINT
+            case 4: case 20: string(); break;    // LUA_TSHRSTR / LUA_TLNGSTR
+            default: ok = false; break;
+            }
+        }
+        n = u32();           // upvalues (instack, idx bytes)
+        emitU32(n);
+        copy((size_t)n * 2);
+        n = u32();           // protos
+        emitU32(n);
+        for (uint32_t i = 0; i < n && ok; ++i) function();
+        n = u32();           // debug: lineinfo ints
+        emitU32(n);
+        copy((size_t)n * 4);
+        n = u32();           // debug: locvars
+        emitU32(n);
+        for (uint32_t i = 0; i < n && ok; ++i) {
+            string();
+            copy(8);         // startpc, endpc
+        }
+        n = u32();           // debug: upvalue names
+        emitU32(n);
+        for (uint32_t i = 0; i < n && ok; ++i) string();
+    }
+};
+}
+
+static bool convertLua53Chunk32to64(const std::vector<uint8_t> &in, std::vector<uint8_t> &out)
+{
+    static const uint8_t kHead[] = {0x1b, 'L', 'u', 'a', 0x53, 0x00, 0x19, 0x93, 0x0d, 0x0a, 0x1a, 0x0a};
+    if (in.size() < 34 || memcmp(in.data(), kHead, sizeof(kHead)) != 0) return false;
+    // sizeof(int)=4, sizeof(size_t)=4 (32-bit build), sizeof(Instruction)=4,
+    // sizeof(lua_Integer)=8, sizeof(lua_Number)=8
+    if (in[12] != 4 || in[13] != 4 || in[14] != 4 || in[15] != 8 || in[16] != 8) return false;
+    Lua53Chunk32Reader r(in);
+    r.copy(13); // signature..size of int (indices 0..12)
+    uint8_t sz8 = 8; // sizeof(size_t) on the 64-bit host Lua (index 13)
+    r.emit(&sz8, 1);
+    r.emit(&in[14], 3); // Instruction, lua_Integer, lua_Number sizes
+    r.p = 17;           // skip past header fields to LUAC_INT
+    r.copy(16);         // LUAC_INT, LUAC_NUM
+    uint8_t nup = r.u8();
+    if (!r.ok) return false;
+    r.emit(&nup, 1);
+    r.function();
+    if (!r.ok || r.p != in.size()) return false;
+    out = std::move(r.out);
+    return true;
+}
+
 static bool runChunk(lua_State *L, const std::string &name, const std::vector<uint8_t> &bytes, std::string &err)
 {
-    if (luaL_loadbuffer(L, (const char *)bytes.data(), bytes.size(), name.c_str()) != LUA_OK) {
+    std::vector<uint8_t> converted;
+    const std::vector<uint8_t> *chunk = &bytes;
+    if (bytes.size() > 4 && bytes[0] == 0x1b) {
+        if (convertLua53Chunk32to64(bytes, converted)) {
+            if (G && G->logOn) G->log("converted 32-bit Lua 5.3 chunk %s (%zu -> %zu bytes)", name.c_str(), bytes.size(), converted.size());
+            chunk = &converted;
+        }
+    }
+    if (luaL_loadbuffer(L, (const char *)chunk->data(), chunk->size(), name.c_str()) != LUA_OK) {
         const char *m = lua_tostring(L, -1);
         err = name + ": load: " + (m ? m : "?");
         lua_pop(L, 1);
