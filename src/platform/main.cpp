@@ -44,7 +44,7 @@ struct Options {
     std::string moves;
     std::string drags;
     std::string movieTest;
-    std::string renderer; // auto|opengles2|opengles|opengl|software (empty: env/config)
+    std::string renderer; // auto|opengles3|opengles2|opengles|opengl|software (empty: env/config)
     std::string rdrags;   // scripted right-button drags (gesture tests)
     double overlayDelay = 0.6;
     bool continueAtStart = false;
@@ -456,34 +456,57 @@ bool Host::init()
         fprintf(stderr, "IMG_Init(PNG) failed: %s\n", IMG_GetError());
         return false;
     }
-    win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                            opts_.width, opts_.height, SDL_WINDOW_RESIZABLE);
-    if (!win_) {
-        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        return false;
-    }
     // Renderer backend selection: CLI --renderer > env ADVHD_RENDERER >
-    // config.txt renderer= > auto.  SDL2 on Linux ships OpenGL, OpenGL ES 2
-    // and software renderers; the OpenGL/GLES ones are GPU accelerated.
-    {
-        std::string req = opts_.renderer;
-        if (req.empty()) {
-            const char *env = getenv("ADVHD_RENDERER");
-            if (env && *env) req = env;
-        }
-        if (req.empty()) {
-            std::string dd = resolveDataDir(game_.resources().gameDir(), opts_.dataDir);
-            UserConfig tmp;
-            if (tmp.load(pathJoin(dd, "config.txt"))) req = tmp.renderer;
-        }
-        for (auto &c : req) c = (char)tolower((unsigned char)c);
-        if (req == "gl") req = "opengl";
-        else if (req == "gles" || req == "gles1" || req == "opengles") req = "opengles";
-        else if (req == "gles2" || req == "glesv2" || req == "opengles2") req = "opengles2";
-        else if (req == "sw" || req == "cpu") req = "software";
-        if (req != "opengl" && req != "opengles" && req != "opengles2" && req != "software") req = "auto";
+    // config.txt renderer= > auto.
+    // Priority: OpenGL ES 3 > OpenGL ES 2 > OpenGL ES > OpenGL > software.
+    std::string req = opts_.renderer;
+    if (req.empty()) {
+        const char *env = getenv("ADVHD_RENDERER");
+        if (env && *env) req = env;
+    }
+    if (req.empty()) {
+        std::string dd = resolveDataDir(game_.resources().gameDir(), opts_.dataDir);
+        UserConfig tmp;
+        if (tmp.load(pathJoin(dd, "config.txt"))) req = tmp.renderer;
+    }
+    for (auto &c : req) c = (char)tolower((unsigned char)c);
+    if (req == "gl") req = "opengl";
+    else if (req == "gles" || req == "gles1" || req == "opengles") req = "opengles";
+    else if (req == "gles2" || req == "glesv2" || req == "opengles2") req = "opengles2";
+    else if (req == "gles3" || req == "glesv3" || req == "opengles3" || req == "es3") req = "opengles3";
+    else if (req == "sw" || req == "cpu") req = "software";
+    if (req != "opengl" && req != "opengles" && req != "opengles2" && req != "opengles3" &&
+        req != "software")
+        req = "auto";
 
-        // SDL2 selects a backend by name through SDL_HINT_RENDER_DRIVER.
+    // GL-capable video backends need a window created with SDL_WINDOW_OPENGL:
+    // SDL's GLES renderer keeps pre-set SDL_GL context attributes (ES 3.0)
+    // only when the window already has that flag (otherwise it resets to ES 2).
+    // Fall back to a plain window when the video driver has no GL support.
+    {
+        Uint32 wflags = SDL_WINDOW_RESIZABLE;
+        if (req != "software") {
+            win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                    opts_.width, opts_.height, wflags | SDL_WINDOW_OPENGL);
+            if (!win_) {
+                SDL_ClearError();
+                SDL_GL_ResetAttributes();
+            }
+        }
+        if (!win_) {
+            win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                    opts_.width, opts_.height, wflags);
+        }
+        if (!win_) {
+            fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return false;
+        }
+    }
+    {
+        // SDL2 selects a backend by name through SDL_HINT_RENDER_DRIVER.  It has
+        // a single GLES renderer ("opengles2") whose context version follows the
+        // SDL_GL attributes when the window is already GL-capable, so we can
+        // explicitly ask it for an OpenGL ES 3.0 context when available.
         auto tryRenderer = [&](const char *drv, Uint32 flags) -> SDL_Renderer * {
             if (drv) SDL_SetHint(SDL_HINT_RENDER_DRIVER, drv);
             else SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
@@ -498,22 +521,76 @@ bool Host::init()
             if (!r) r = tryRenderer(drv, SDL_RENDERER_ACCELERATED);
             return r;
         };
-        if (req == "software") {
-            ren_ = tryRenderer("software", 0);
-        } else if (req != "auto") {
-            ren_ = tryGpu(req.c_str());
+        auto glString = [&](unsigned int name) -> const char * {
+            typedef const unsigned char *(*GetStringFn)(unsigned int);
+            GetStringFn fn = (GetStringFn)SDL_GL_GetProcAddress("glGetString");
+            if (!fn || !SDL_GL_GetCurrentContext()) return nullptr;
+            return (const char *)fn(name);
+        };
+        auto esMajor = [&]() -> int {
+            const char *v = glString(0x1F02); // GL_VERSION
+            if (!v || strncmp(v, "OpenGL ES ", 10) != 0) return 0;
+            return atoi(v + 10);
+        };
+        auto tryGles = [&](int major, int minor) -> SDL_Renderer * {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
+            SDL_Renderer *r = tryRenderer("opengles2", SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+            if (!r) r = tryRenderer("opengles2", SDL_RENDERER_ACCELERATED);
+            return r;
+        };
+        auto tryEs3 = [&]() -> SDL_Renderer * {
+            SDL_Renderer *r = tryGles(3, 0);
+            if (r) {
+                int maj = esMajor();
+                if (maj < 3) {
+                    logf("ui", "OpenGL ES 3 context not provided (got ES%d), falling back to ES2", maj);
+                    SDL_DestroyRenderer(r);
+                    r = nullptr;
+                } else {
+                    logf("ui", "OpenGL ES 3 context active (%s)", glString(0x1F02) ? glString(0x1F02) : "ES3");
+                }
+            }
+            return r;
+        };
+        auto tryNamed = [&](const std::string &name) -> SDL_Renderer * {
+            if (name == "opengles3") {
+                return tryEs3();
+            }
+            if (name == "opengles2") {
+                return tryGles(2, 0);
+            }
+            if (name == "opengles") {
+                SDL_GL_ResetAttributes();
+                return tryGpu("opengles");
+            }
+            if (name == "opengl") {
+                SDL_GL_ResetAttributes();
+                return tryGpu("opengl");
+            }
+            if (name == "software") {
+                SDL_GL_ResetAttributes();
+                return tryRenderer("software", 0);
+            }
+            return nullptr;
+        };
+
+        if (req != "auto") {
+            ren_ = tryNamed(req);
             if (!ren_) logf("ui", "requested renderer '%s' failed, falling back to auto priority", req.c_str());
         }
         if (!ren_) {
-            // Default priority: OpenGL ES 2 > OpenGL ES > OpenGL > software.
-            static const char *const kPriority[] = {"opengles2", "opengles", "opengl"};
-            for (const char *drv : kPriority) {
-                if (req == drv) continue; // already tried above
-                ren_ = tryGpu(drv);
+            static const char *const kPriority[] = {"opengles3", "opengles2", "opengles", "opengl", "software"};
+            for (const char *cand : kPriority) {
+                if (req == cand) continue; // already tried above
+                ren_ = tryNamed(cand);
                 if (ren_) break;
             }
-            if (!ren_) ren_ = tryRenderer("software", 0);
-            if (!ren_) ren_ = tryRenderer(nullptr, 0);
+            if (!ren_) {
+                SDL_GL_ResetAttributes();
+                ren_ = tryRenderer(nullptr, 0);
+            }
         }
         if (!ren_) {
             fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
@@ -542,7 +619,14 @@ bool Host::init()
         if (SDL_GetRendererInfo(ren_, &ri) == 0 && ri.name) rn = ri.name;
         int ow = 0, oh = 0;
         SDL_GetRendererOutputSize(ren_, &ow, &oh);
-        logf("ui", "video driver: %s, renderer: %s, frameTarget=%d output=%dx%d", SDL_GetCurrentVideoDriver(), rn, (int)useFrameTarget_, ow, oh);
+        const char *glv = nullptr;
+        if (strstr(rn, "opengl") || strstr(rn, "opengles")) {
+            typedef const unsigned char *(*GetStringFn)(unsigned int);
+            GetStringFn gs = (GetStringFn)SDL_GL_GetProcAddress("glGetString");
+            if (gs && SDL_GL_GetCurrentContext()) glv = (const char *)gs(0x1F02);
+        }
+        logf("ui", "video driver: %s, renderer: %s (%s), frameTarget=%d output=%dx%d", SDL_GetCurrentVideoDriver(),
+             rn, glv && glv[0] ? glv : "software", (int)useFrameTarget_, ow, oh);
     }
 
     if (TTF_Init() != 0) {
@@ -4046,7 +4130,7 @@ void printUsage(const char *argv0)
            "  --shot-interval <sec>  screenshot interval (default 1.0)\n"
            "  --width <w> --height <h>  window size (default 1280x720)\n"
            "  --fullscreen          start in fullscreen (also toggled with F11 / Alt+Enter)\n"
-           "  --renderer <name>     rendering backend: auto | opengles2 | opengles | opengl | software\n"
+           "  --renderer <name>     rendering backend: auto | opengles3 | opengles2 | opengles | opengl | software\n"
            "                         (also ADVHD_RENDERER env or config.txt renderer=)\n"
            "  --no-audio --no-typewriter --log --verbose\n"
            "  --dump-script <name>   disassemble a ws2 script and exit\n",
