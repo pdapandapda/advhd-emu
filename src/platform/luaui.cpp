@@ -1741,7 +1741,9 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
 void LuaUIImpl::drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy, float alpha, float scx, float scy)
 {
     if (!sub.visible) return;
-    if (sub.hitTest) return; // hit-only placeholder layers are never drawn
+    // hitTest is a pure input flag; visibility is controlled by color alpha.
+    // Older AdvHD scripts (e.g. SLEEPLESS) reuse the visible button image as
+    // the hit sublayer, so skipping hitTest sublayers would hide the buttons.
     float sa = sub.color.a * alpha;
     if (sa <= 0.003f) return;
     SDL_Texture *tex = nullptr;

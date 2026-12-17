@@ -731,6 +731,8 @@ bool Host::init()
                 // 2 side cut / 3 no scaling
                 aspectMode_ = (arg >= 0 && arg <= 3) ? arg : 0;
                 luaUi_.setRegistryDword("zoomMode", aspectMode_);
+                luaUi_.setRegistryDword("KeepAspectRatio", aspectMode_);
+                if (luaReady_) luaUi_.callInt("aspectChangeNotification", aspectMode_);
                 logf("ui", "aspect mode=%d", aspectMode_);
                 break;
             case RQ_WINDOWDBYDSIZE:  // 全高清: window client 1920x1080 (clamped)
@@ -963,7 +965,9 @@ bool Host::init()
                 luaUi_.setRegistryDword("InfoDisableFlagReset", 1);
             }
             // script convention: screenMode 0 = fullscreen, 1 = windowed
+            // (newer scripts read "screenMode", older AdvHD reads "ScreenMode")
             luaUi_.setRegistryDword("screenMode", cfg_.fullscreen ? 0 : 1);
+            luaUi_.setRegistryDword("ScreenMode", cfg_.fullscreen ? 0 : 1);
             // original game default: the message-window toolbar stays tucked
             // below the bottom edge and slides up when the cursor approaches it
             // (script's own g_MswMenuHopup / HopOne behaviour).
@@ -978,9 +982,12 @@ bool Host::init()
                 luaUi_.setRegistryDefault("MswMenuHopup", 1);
             }
             // wide-screen (aspect) mode is persisted in the Lua registry
-            aspectMode_ = luaUi_.getRegistryDword("zoomMode", 0);
+            // (newer scripts use "zoomMode", older AdvHD uses "KeepAspectRatio")
+            aspectMode_ = luaUi_.getRegistryDword("zoomMode", -1);
+            if (aspectMode_ < 0) aspectMode_ = luaUi_.getRegistryDword("KeepAspectRatio", 0);
             if (aspectMode_ < 0 || aspectMode_ > 3) aspectMode_ = 0;
             luaUi_.setRegistryDword("zoomMode", aspectMode_);
+            luaUi_.setRegistryDword("KeepAspectRatio", aspectMode_);
             // The "return to previous choice" (RtpC) button is enabled only
             // when a choice checkpoint exists.
             luaSelectAvail_ = fileExists(selectSavePath(dataDir_));
@@ -1383,6 +1390,7 @@ void Host::toggleFullscreen()
     int mode = cfg_.fullscreen ? 0 : 1;   // 0 = fullscreen, 1 = windowed
     if (luaReady_) {
         luaUi_.setRegistryDword("screenMode", mode);
+        luaUi_.setRegistryDword("ScreenMode", mode);
         luaUi_.callInt("screenChangeNotification", mode);
         if (!luaUi_.ok()) logf("lua", "screenChangeNotification error: %s", luaUi_.lastError().c_str());
     }
@@ -1453,11 +1461,15 @@ void Host::windowToLogical(float wx, float wy, float &lx, float &ly) const
 
 void Host::notifyScreenChanged()
 {
+    // Called when the output size changes without a fullscreen toggle (window
+    // resize, 通常/全高清).  Older AdvHD scripts implement
+    // screenChangeNotification() as a *toggle* of g_screenMode (ignoring the
+    // argument), so it must only be invoked from toggleFullscreen(); resize
+    // notifications go through aspectChangeNotification(zoomMode), which both
+    // script generations handle idempotently.
     if (!luaReady_) return;
-    int mode = cfg_.fullscreen ? 0 : 1;
-    luaUi_.setRegistryDword("screenMode", mode);
-    luaUi_.callInt("screenChangeNotification", mode);
-    if (!luaUi_.ok()) logf("lua", "screenChangeNotification error: %s", luaUi_.lastError().c_str());
+    luaUi_.callInt("aspectChangeNotification", aspectMode_);
+    if (!luaUi_.ok()) logf("lua", "aspectChangeNotification error: %s", luaUi_.lastError().c_str());
 }
 
 void Host::applyWindowSize(int w, int h)
