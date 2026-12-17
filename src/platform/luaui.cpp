@@ -208,6 +208,7 @@ struct LuaUIImpl {
     std::vector<std::string> logVoices; // parallel to logLines: voice file for backlog replay
     std::unordered_map<std::string, int> logHeightCache;
     int logPageLines = 4;
+    int logHitLine = -1;
     std::unordered_map<int, bool> flags;
     std::unordered_map<int, double> vars;
     std::unordered_map<int, std::string> strs;
@@ -981,11 +982,129 @@ static int ll_logHitText(lua_State *L)
             if (y >= r.y && y < r.y + r.h) { hit = r.index; break; }
         }
     }
+    G->logHitLine = hit;
     lua_pushinteger(L, hit);
     return 1;
 }
+static void ensureLogAtBottom(Layer *l)
+{
+    if (l->logInited) return;
+    l->logInited = true;
+    int total = G->logContentHeight(l);
+    int page = (int)l->h;
+    if (page < 1) page = 1;
+    l->logStart = total > page ? page - total : 0;
+}
+
+// Newer AdvHD scripts (e.g. Great Deceiver) drive the backlog with a
+// line-index based API instead of the older pixel-offset one.
+static int ll_getLogTextDrawCount(lua_State *L)
+{
+    // getLogTextDrawCount(setName, key, startLine) -> number of rows on page
+    Layer *l = findLogLayer(L);
+    int count = 0;
+    if (l && l->isLog) {
+        ensureLogAtBottom(l);
+        auto rows = G->logRows(l);
+        float top = l->y, bottom = l->y + l->h;
+        for (auto &r : rows) {
+            if (r.y + r.h > top + 0.5f && r.y < bottom - 0.5f) ++count;
+        }
+    }
+    lua_pushinteger(L, count);
+    return 1;
+}
+static int ll_getLogTextLine(lua_State *L)
+{
+    // getLogTextLine(setName, key, a, b) -> totalLines, topVisibleLine
+    Layer *l = findLogLayer(L);
+    int total = 0, topIdx = 0;
+    if (l && l->isLog) {
+        ensureLogAtBottom(l);
+        auto rows = G->logRows(l);
+        total = (int)rows.size();
+        float top = l->y;
+        for (int i = 0; i < total; ++i) {
+            topIdx = i;
+            if (rows[i].y + rows[i].h > top + 0.5f) break;
+        }
+    }
+    lua_pushinteger(L, total);
+    lua_pushinteger(L, topIdx);
+    return 2;
+}
+static int ll_getLogTextRect(lua_State *L)
+{
+    // getLogTextRect(setName, key, line, a, b, c) -> x, y, w, h
+    Layer *l = findLogLayer(L);
+    int want = optInt(L, 4, -1);
+    float rx = 0, ry = 0, rw = 0, rh = 0;
+    if (l && l->isLog) {
+        ensureLogAtBottom(l);
+        auto rows = G->logRows(l);
+        if (want < 0) want = G->logHitLine;
+        for (auto &r : rows) {
+            if (r.index == want || (want < 0 && r.index == (rows.empty() ? -1 : rows[0].index))) {
+                rx = r.x; ry = r.y; rw = r.w; rh = r.h;
+                break;
+            }
+        }
+    }
+    lua_pushnumber(L, rx);
+    lua_pushnumber(L, ry);
+    lua_pushnumber(L, rw);
+    lua_pushnumber(L, rh);
+    return 4;
+}
+static int ll_getLogLineToIndex(lua_State *L)
+{
+    // getLogLineToIndex(setName, key, line) -> log line index
+    Layer *l = findLogLayer(L);
+    int line = optInt(L, 4, -1);
+    if (l && l->isLog) {
+        auto rows = G->logRows(l);
+        if (line >= 0 && line < (int)rows.size()) line = rows[line].index;
+        else line = -1;
+    }
+    lua_pushinteger(L, line);
+    return 1;
+}
+static int ll_getLastTextPos(lua_State *L)
+{
+    // getLastTextPos(setName, key, a, b) -> x, y of the end of the text block
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    float x = l ? l->x : 0, y = l ? l->y : 0;
+    if (l && l->isText && !l->text.empty()) {
+        int px = l->fontSize > 0 ? l->fontSize : 32;
+        int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+        std::string last = l->text;
+        size_t nl = last.find_last_of('\n');
+        if (nl != std::string::npos) last = last.substr(nl + 1);
+        TTF_Font *f = G->getFont(px);
+        int tw = 0, th = 0;
+        if (f) TTF_SizeUTF8(f, last.c_str(), &tw, &th);
+        int lines = 1;
+        for (char c : l->text) if (c == '\n') ++lines;
+        x = l->x + (float)tw;
+        y = l->y + (float)(lines * (px + 8));
+    }
+    lua_pushnumber(L, x);
+    lua_pushnumber(L, y);
+    return 2;
+}
 static int ll_pageUpLogText(lua_State *L)
 {
+    Layer *l = findLogLayer(L);
+    if (l && l->isLog) {
+        ensureLogAtBottom(l);
+        auto rows = G->logRows(l);
+        int count = 0;
+        float top = l->y, bottom = l->y + l->h;
+        for (auto &r : rows)
+            if (r.y + r.h > top + 0.5f && r.y < bottom - 0.5f) ++count;
+        if (count > 0) { lua_pushinteger(L, count); return 1; }
+    }
     lua_pushinteger(L, G->logPageLines);
     return 1;
 }
@@ -1040,9 +1159,18 @@ static int ll_insertThumbnailLayer(lua_State *L)
         lua_pushboolean(L, 0);
         return 1;
     }
-    // The engine scales save thumbnails into the 288x162 slot window
-    // (GameInfo getSaveInfo); the script only sets the layer position.
-    const float thumbW = 288.f, thumbH = 162.f;
+    // The native engine displays save thumbnails at 1/8 of the internal canvas
+    // (1920x1080 -> 240x135; 1280x720 -> 160x90); the script places the date
+    // text right beneath that box and only sets the layer position.
+    float thumbW = 240.f, thumbH = 135.f;
+    {
+        lua_getglobal(L, "APP_INTERNAL_WIDTH");
+        if (lua_isnumber(L, -1)) {
+            float lw = (float)lua_tonumber(L, -1);
+            if (lw >= 320.f) { thumbW = lw / 8.f; thumbH = thumbW * 9.f / 16.f; }
+        }
+        lua_pop(L, 1);
+    }
     l->w = thumbW;
     l->h = thumbH;
     l->isThumbnail = true;
@@ -2504,6 +2632,30 @@ static int cf_FindNewData(lua_State *L)
     int mode = optInt(L, 1, 4);
     int prevMode = optInt(L, 2, 0);
     int prevIdx = optInt(L, 3, 0);
+    if (mode == 0) {
+        // Newer scripts query mode 0 for the newest save of any kind.
+        // Return (type, index): 0 = normal, 1 = quick, 2 = auto; no data = -1.
+        int bestType = -1, bestIdx = 0;
+        long long bestMtime = -1;
+        const int modes[3] = {4, 1, 2};
+        const int limits[3] = {kNormalSlotCount, kQuickSlotCount, kAutoSlotCount};
+        const int types[3] = {0, 1, 2};
+        for (int m = 0; m < 3; ++m) {
+            for (int i = 1; i <= limits[m]; ++i) {
+                int slot = saveModeToSlot(modes[m], i);
+                if (slot < 0 || !saveSlotExists(slot)) continue;
+                SaveSlotMeta meta = readSlotMeta(G->dataDir, slot);
+                if (meta.mtime >= bestMtime) {
+                    bestMtime = meta.mtime;
+                    bestType = types[m];
+                    bestIdx = i;
+                }
+            }
+        }
+        lua_pushinteger(L, bestType);
+        lua_pushinteger(L, bestIdx);
+        return 2;
+    }
     int limit = mode == 4 ? kNormalSlotCount : (mode == 2 ? kAutoSlotCount : kQuickSlotCount);
     int start = (prevMode == mode && prevIdx > 0 && prevIdx <= limit) ? prevIdx - 1 : limit;
     // newest = highest existing index not after the previous cursor
@@ -2879,6 +3031,11 @@ static const luaL_Reg kLayersMethods[] = {
     {"setCameraLayer", ll_noopBool},
     {"setClipLayer", ll_noopBool},
     {"getLogTextInfo", ll_getLogTextInfo},
+    {"getLogTextDrawCount", ll_getLogTextDrawCount},
+    {"getLogTextLine", ll_getLogTextLine},
+    {"getLogTextRect", ll_getLogTextRect},
+    {"getLogLineToIndex", ll_getLogLineToIndex},
+    {"getLastTextPos", ll_getLastTextPos},
     {"setLogTextStart", ll_setLogTextStart},
     {"pageUpLogText", ll_pageUpLogText},
     {"onWheelMouseLogLayer", ll_onWheelMouseLogLayer},
@@ -4037,6 +4194,9 @@ void LuaUI::setMessageText(const std::string &name, const std::string &body)
     }
     Layer *nm = d_->findLayer(s, "Name01");
     if (nm && nm->isText) {
+        // Scripts that create the name layer hidden rely on the native engine
+        // to toggle it with the presence of a speaker name.
+        nm->visible = !name.empty();
         nm->text = name;
         nm->fontSize = 38;
         nm->textARGB = 0xFFFFE4AA;

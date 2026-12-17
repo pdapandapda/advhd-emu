@@ -23,6 +23,9 @@ std::string cleanMessageText(const std::string &in)
             char c = in[i + 1];
             if (c == 'n') { out.push_back('\n'); i += 2; continue; }
             if (c == 'r') { i += 2; continue; }
+            // \d ... \d wraps styled spans (inner monologue in newer titles);
+            // render the enclosed text without leaking the markup into the body.
+            if (c == 'd') { i += 2; continue; }
             if (c == '\\') { out.push_back('\\'); i += 2; continue; }
         }
         out.push_back(in[i++]);

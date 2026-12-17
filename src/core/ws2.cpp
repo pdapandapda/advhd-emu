@@ -318,13 +318,20 @@ static const Ws2Sig kWs2Sigs[] = {
 static int detectSingleByteEncoding(const std::vector<uint8_t> &d)
 {
     // 2 = Shift-JIS (CP932), 1 = GBK/GB18030
-    long sjisKana = 0, gbkCjk = 0;
+    long sjisKana = 0, sjisKanji = 0, gbkCjk = 0;
     for (size_t i = 0; i + 1 < d.size(); ++i) {
         uint8_t a = d[i], b = d[i + 1];
         if ((a == 0x82 && b >= 0xA0 && b <= 0xF1) || (a == 0x83 && b >= 0x40 && b <= 0x96)) ++sjisKana;
+        // Shift-JIS kanji: lead 0x81-0x9F (level-1/2 rows); GBK level-1/2 text
+        // uses 0xB0-0xF7 leads, so these rows are strong Shift-JIS evidence.
+        if (a >= 0x81 && a <= 0x9F && ((b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFC))) ++sjisKanji;
         if (a >= 0xB0 && a <= 0xF7 && b >= 0xA1 && b <= 0xFE) ++gbkCjk;
     }
+    // English-localized builds often contain no kana at all, only a few
+    // Shift-JIS kanji in resource names (e.g. 麗亜 / 鈴鹿); kana alone is not
+    // enough to identify Shift-JIS.
     if (sjisKana >= 3 && sjisKana * 3 > gbkCjk) return 2;
+    if (sjisKana * 2 + sjisKanji > gbkCjk * 2) return 2;
     return 1;
 }
 

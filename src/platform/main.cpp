@@ -1234,7 +1234,9 @@ Host::Tex *Host::getSceneTex(const std::string &image, const std::vector<uint16_
                     for (int i = (int)pna.layers.size() - 1; i >= 0; --i) {
                         const PnaLayer &pl = pna.layers[i];
                         if (pl.png.empty() || pl.id < 0) continue;
-                        if (!frames.empty() && std::find(frames.begin(), frames.end(), (uint16_t)pl.id) == frames.end())
+                        // CharacterImage (0x39) frame numbers are PNA record
+                        // indices (same numbering the Lua UI uses for sublayers).
+                        if (!frames.empty() && std::find(frames.begin(), frames.end(), (uint16_t)pl.index) == frames.end())
                             continue;
                         SDL_RWops *rw = SDL_RWFromConstMem(pl.png.data(), (int)pl.png.size());
                         if (!rw) continue;
@@ -3481,6 +3483,10 @@ void Host::updateLuaMessageWindow()
         luaMsgReveal_ = (size_t)-1;
         luaMsgName_ = game_.msgName();
         luaUi_.setMessageHidden(false);
+        // Native engine contract: the script decides the name plate visibility
+        // through this global (it also toggles the Msg01 name-back sublayers).
+        if (luaUi_.hasFunction("nameWindowVisible"))
+            luaUi_.callInt("nameWindowVisible", luaMsgName_.empty() ? 0 : 1);
         luaUi_.appendLog(game_.msgName(), game_.msgText());
         pendingLogVoice_ = true; // bind the VM's PlayVoice event (same frame) to this line
         luaUi_.setMessageText(luaMsgName_, std::string());
