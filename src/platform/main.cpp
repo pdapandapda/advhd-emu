@@ -171,7 +171,11 @@ private:
     uint64_t frameStamp_ = 1;
     SDL_Texture *dialogTex_ = nullptr;
     int dialogW_ = 0, dialogH_ = 0;
-    // 1920x1080 frame texture + wide-screen presentation (config "宽屏模式")
+    // offscreen logical frame texture + wide-screen presentation (config "宽屏模式")
+    // Logical canvas size defaults to 1920x1080; newer AdvHD titles build their
+    // UI/scenes for a different internal size (e.g. 1280x720, exposed through
+    // APP_INTERNAL_WIDTH/HEIGHT), which is read from the script suite at init.
+    int logicalW_ = 1920, logicalH_ = 1080;
     SDL_Texture *frameTex_ = nullptr;
     bool useFrameTarget_ = false;
     int aspectMode_ = 0; // 0 letterbox, 1 full stretch, 2 side cut (cover), 3 no scaling
@@ -335,6 +339,7 @@ private:
     SDL_Texture *makeTextureFromMemory(const std::vector<uint8_t> &bytes, int &w, int &h);
     SDL_Texture *loadTexFromFile(const std::string &path);
     Tex *getTex(ResKind kind, const std::string &name);
+    Tex *getSceneTex(const std::string &image, const std::vector<uint16_t> &frames);
     void loadDialogFrame();
     void loadTitle();
     void evictTextures();
@@ -361,6 +366,7 @@ private:
     void toggleFullscreen();
     void computePresentRect(int ow, int oh, SDL_Rect &dst) const;
     void presentFrame();
+    void setLogicalSize(int w, int h);
     void windowToLogical(float wx, float wy, float &lx, float &ly) const;
     void applyWindowSize(int w, int h);
     void notifyScreenChanged();
@@ -949,6 +955,12 @@ bool Host::init()
         luaReady_ = luaUi_.init(game_.resources(), game_.resources().gameDir(), dataDir_, ren_, cb);
         luaUi_.setLog(opts_.verbose);
         if (luaReady_) {
+            // Newer script suites declare their logical canvas size as
+            // APP_INTERNAL_WIDTH/HEIGHT (1920x1080 in older titles, 1280x720
+            // in newer ones).  Match the offscreen frame / input mapping to it.
+            int lw = (int)std::lround(luaUi_.getGlobalNumber("APP_INTERNAL_WIDTH", logicalW_));
+            int lh = (int)std::lround(luaUi_.getGlobalNumber("APP_INTERNAL_HEIGHT", logicalH_));
+            if (lw >= 320 && lh >= 180 && (lw != logicalW_ || lh != logicalH_)) setLogicalSize(lw, lh);
             luaUiStart_ = nowSec();
             // restore persisted script settings (confirm-dialog flags, text/auto
             // speed, boolean toggles written by finalizeLegacyGame)
@@ -1184,6 +1196,75 @@ Host::Tex *Host::getTex(ResKind kind, const std::string &rawName)
     return &res.first->second;
 }
 
+Host::Tex *Host::getSceneTex(const std::string &image, const std::vector<uint16_t> &frames)
+{
+    // Plain PNG/BMP scene images use the normal cache.
+    if (!endsWithCI(image, ".PNA")) return getTex(ResKind::Graphic, image);
+    // PNA character/event graphics: only the sublayers selected by the script's
+    // CharacterImage (0x39) instructions are visible.  Composite them (PNA
+    // record order is front-to-back, so draw from last record to first) into a
+    // single canvas texture and cache it by image + frame set.
+    std::vector<uint16_t> keyFrames = frames;
+    std::sort(keyFrames.begin(), keyFrames.end());
+    keyFrames.erase(std::unique(keyFrames.begin(), keyFrames.end()), keyFrames.end());
+    std::string key = upperAscii(image) + "#";
+    for (size_t i = 0; i < keyFrames.size(); ++i) { if (i) key += ","; key += std::to_string(keyFrames[i]); }
+    auto it = texCache_.find(key);
+    if (it != texCache_.end()) {
+        it->second.lastUsed = frameStamp_;
+        return &it->second;
+    }
+    Tex tex;
+    tex.lastUsed = frameStamp_;
+    std::vector<uint8_t> bytes;
+    if (game_.resources().read(upperAscii(image), ResKind::Graphic, bytes)) {
+        PnaFile pna;
+        if (parsePna(bytes, pna)) {
+            int W = (int)pna.canvasW, H = (int)pna.canvasH;
+            if (W <= 0 || H <= 0) {
+                for (auto &l : pna.layers) {
+                    W = std::max(W, l.x + l.w);
+                    H = std::max(H, l.y + l.h);
+                }
+            }
+            if (W > 0 && H > 0) {
+                SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_ABGR8888);
+                if (surf) {
+                    SDL_FillRect(surf, nullptr, SDL_MapRGBA(surf->format, 0, 0, 0, 0));
+                    for (int i = (int)pna.layers.size() - 1; i >= 0; --i) {
+                        const PnaLayer &pl = pna.layers[i];
+                        if (pl.png.empty() || pl.id < 0) continue;
+                        if (!frames.empty() && std::find(frames.begin(), frames.end(), (uint16_t)pl.id) == frames.end())
+                            continue;
+                        SDL_RWops *rw = SDL_RWFromConstMem(pl.png.data(), (int)pl.png.size());
+                        if (!rw) continue;
+                        SDL_Surface *src = IMG_Load_RW(rw, 1);
+                        if (!src) continue;
+                        SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_BLEND);
+                        if (pl.opacity > 0.0 && pl.opacity < 0.999)
+                            SDL_SetSurfaceAlphaMod(src, (Uint8)std::max(0, std::min(255, (int)lround(pl.opacity * 255.0))));
+                        SDL_Rect dst{pl.x, pl.y, pl.w > 0 ? pl.w : src->w, pl.h > 0 ? pl.h : src->h};
+                        if (src->w == dst.w && src->h == dst.h) SDL_BlitSurface(src, nullptr, surf, &dst);
+                        else SDL_BlitScaled(src, nullptr, surf, &dst);
+                        SDL_FreeSurface(src);
+                    }
+                    tex.t = SDL_CreateTextureFromSurface(ren_, surf);
+                    tex.w = W;
+                    tex.h = H;
+                    if (tex.t) SDL_SetTextureBlendMode(tex.t, SDL_BLENDMODE_BLEND);
+                    SDL_FreeSurface(surf);
+                }
+            }
+        }
+    }
+    if (!tex.t) {
+        tex.failed = true;
+        logf("tex", "missing or bad scene PNA: %s", key.c_str());
+    }
+    auto res = texCache_.emplace(key, tex);
+    return &res.first->second;
+}
+
 void Host::loadDialogFrame()
 {
     std::vector<uint8_t> data;
@@ -1397,6 +1478,28 @@ void Host::toggleFullscreen()
     logf("ui", "fullscreen=%d", (int)cfg_.fullscreen);
 }
 
+void Host::setLogicalSize(int w, int h)
+{
+    if (w < 320 || h < 180) return;
+    logicalW_ = w;
+    logicalH_ = h;
+    lastOutW_ = lastOutH_ = 0;
+    if (useFrameTarget_ && frameTex_) {
+        SDL_SetRenderTarget(ren_, nullptr);
+        SDL_DestroyTexture(frameTex_);
+        frameTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!frameTex_) {
+            useFrameTarget_ = false;
+            SDL_RenderSetLogicalSize(ren_, w, h);
+        } else {
+            SDL_SetTextureBlendMode(frameTex_, SDL_BLENDMODE_NONE);
+        }
+    } else {
+        SDL_RenderSetLogicalSize(ren_, w, h);
+    }
+    logf("ui", "logical canvas %dx%d", w, h);
+}
+
 void Host::computePresentRect(int ow, int oh, SDL_Rect &dst) const
 {
     if (ow <= 0 || oh <= 0) { dst = SDL_Rect{0, 0, 0, 0}; return; }
@@ -1408,16 +1511,16 @@ void Host::computePresentRect(int ow, int oh, SDL_Rect &dst) const
         dst = SDL_Rect{0, 0, ow, oh};
     } else if (mode == 2) {
         // 边缘裁剪: keep aspect, scale to cover, crop the overflow
-        double s = std::max((double)ow / SCREEN_W, (double)oh / SCREEN_H);
-        int w = (int)std::lround(SCREEN_W * s), h = (int)std::lround(SCREEN_H * s);
+        double s = std::max((double)ow / logicalW_, (double)oh / logicalH_);
+        int w = (int)std::lround(logicalW_ * s), h = (int)std::lround(logicalH_ * s);
         dst = SDL_Rect{(ow - w) / 2, (oh - h) / 2, w, h};
     } else if (mode == 3) {
         // 无修正: native 1920x1080 pixels, centered without scaling
-        dst = SDL_Rect{(ow - SCREEN_W) / 2, (oh - SCREEN_H) / 2, SCREEN_W, SCREEN_H};
+        dst = SDL_Rect{(ow - logicalW_) / 2, (oh - logicalH_) / 2, logicalW_, logicalH_};
     } else {
         // 信箱模式: letterbox, keep aspect
-        double s = std::min((double)ow / SCREEN_W, (double)oh / SCREEN_H);
-        int w = (int)std::lround(SCREEN_W * s), h = (int)std::lround(SCREEN_H * s);
+        double s = std::min((double)ow / logicalW_, (double)oh / logicalH_);
+        int w = (int)std::lround(logicalW_ * s), h = (int)std::lround(logicalH_ * s);
         dst = SDL_Rect{(ow - w) / 2, (oh - h) / 2, w, h};
     }
 }
@@ -1455,8 +1558,8 @@ void Host::windowToLogical(float wx, float wy, float &lx, float &ly) const
     SDL_Rect dst;
     computePresentRect(ow, oh, dst);
     if (dst.w <= 0 || dst.h <= 0) { lx = wx; ly = wy; return; }
-    lx = (wx - (float)dst.x) * (float)SCREEN_W / (float)dst.w;
-    ly = (wy - (float)dst.y) * (float)SCREEN_H / (float)dst.h;
+    lx = (wx - (float)dst.x) * (float)logicalW_ / (float)dst.w;
+    ly = (wy - (float)dst.y) * (float)logicalH_ / (float)dst.h;
 }
 
 void Host::notifyScreenChanged()
@@ -1675,13 +1778,13 @@ void Host::renderMovie()
     SDL_SetRenderDrawColor(ren_, 0, 0, 0, 255);
     SDL_RenderClear(ren_);
     if (movieTex_) {
-        double sc = std::min((double)SCREEN_W / w, (double)SCREEN_H / h);
+        double sc = std::min((double)logicalW_ / w, (double)logicalH_ / h);
         int dw = (int)lround(w * sc), dh = (int)lround(h * sc);
-        SDL_Rect dst{(SCREEN_W - dw) / 2, (SCREEN_H - dh) / 2, dw, dh};
+        SDL_Rect dst{(logicalW_ - dw) / 2, (logicalH_ - dh) / 2, dw, dh};
         SDL_RenderCopy(ren_, movieTex_, nullptr, &dst);
     }
     if (movie_.position() < 8.0) {
-        drawTextShaded("点击 / 按键跳过", fontSmall_, SCREEN_W - 250, SCREEN_H - 40,
+        drawTextShaded("点击 / 按键跳过", fontSmall_, logicalW_ - 250, logicalH_ - 40,
                        SDL_Color{235, 235, 235, 190}, 1);
     }
 }
@@ -1907,8 +2010,8 @@ void Host::onPrimaryClick()
         const auto &ch = game_.choices();
         int boxW = 1000, boxH = 72, gap = 20;
         int total = (int)ch.size() * boxH + ((int)ch.size() - 1) * gap;
-        int y0 = (SCREEN_H - total) / 2;
-        int x0 = (SCREEN_W - boxW) / 2;
+        int y0 = (logicalH_ - total) / 2;
+        int x0 = (logicalW_ - boxW) / 2;
         for (int i = 0; i < (int)ch.size(); ++i) {
             int y = y0 + i * (boxH + gap);
             if (inRect(mouseX_, mouseY_, x0, y, boxW, boxH)) {
@@ -2100,8 +2203,8 @@ void Host::drawTextureRect(SDL_Texture *t, int x, int y, int w, int h, int pivot
     if (!t) return;
     SDL_Rect dst{x, y, w, h};
     if (pivotMode == 1) {   // centre on screen + offset : x,y are centre offsets
-        dst.x = SCREEN_W / 2 + x - w / 2;
-        dst.y = SCREEN_H / 2 + y - h / 2;
+        dst.x = logicalW_ / 2 + x - w / 2;
+        dst.y = logicalH_ / 2 + y - h / 2;
     }
     auto c8 = [](float v) -> Uint8 {
         if (v < 0.f) v = 0.f;
@@ -3322,7 +3425,7 @@ void Host::renderScene()
     SDL_RenderClear(ren_);
     for (const LayerState *L : game_.orderedLayers()) {
         if (!L->visible || L->image.empty()) continue;
-        Tex *tx = getTex(ResKind::Graphic, L->image);
+        Tex *tx = getSceneTex(L->image, L->frames);
         if (!tx || !tx->t) continue;
         int w = (int)lround(tx->w * L->sx);
         int h = (int)lround(tx->h * L->sy);
@@ -3333,7 +3436,7 @@ void Host::renderScene()
     if (oa > 0.001f && !game_.overlayImage().empty()) {
         Tex *ot = getTex(ResKind::Graphic, game_.overlayImage());
         if (ot && ot->t) {
-            SDL_Rect dst{0, 0, SCREEN_W, SCREEN_H};
+            SDL_Rect dst{0, 0, logicalW_, logicalH_};
             SDL_SetTextureAlphaMod(ot->t, (Uint8)(oa * 255.f));
             SDL_RenderCopy(ren_, ot->t, nullptr, &dst);
             SDL_SetTextureAlphaMod(ot->t, 255);
@@ -3497,8 +3600,8 @@ void Host::renderChoices()
     int boxW = 1000, boxH = 72, gap = 20;
     int n = (int)ch.size();
     int total = n * boxH + (n - 1) * gap;
-    int y0 = (SCREEN_H - total) / 2;
-    int x0 = (SCREEN_W - boxW) / 2;
+    int y0 = (logicalH_ - total) / 2;
+    int x0 = (logicalW_ - boxW) / 2;
     for (int i = 0; i < n; ++i) {
         int y = y0 + i * (boxH + gap);
         bool hov = inRect(mouseX_, mouseY_, x0, y, boxW, boxH);
@@ -3587,10 +3690,10 @@ void Host::renderToast()
     int w = s->w, h = s->h;
     SDL_FreeSurface(s);
     if (!t) return;
-    SDL_Rect bg{SCREEN_W / 2 - w / 2 - 24, 14, w + 48, h + 20};
+    SDL_Rect bg{logicalW_ / 2 - w / 2 - 24, 14, w + 48, h + 20};
     SDL_SetRenderDrawColor(ren_, 0, 0, 0, 200);
     SDL_RenderFillRect(ren_, &bg);
-    SDL_Rect dst{SCREEN_W / 2 - w / 2, 24, w, h};
+    SDL_Rect dst{logicalW_ / 2 - w / 2, 24, w, h};
     SDL_RenderCopy(ren_, t, nullptr, &dst);
     SDL_DestroyTexture(t);
 }
@@ -3658,14 +3761,14 @@ void Host::saveScreenshot(const std::string &path)
             logf("shot", "SetRenderTarget failed: %s", SDL_GetError());
             return;
         }
-        std::vector<uint8_t> fpix((size_t)SCREEN_W * SCREEN_H * 4);
-        int rc = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), SCREEN_W * 4);
+        std::vector<uint8_t> fpix((size_t)logicalW_ * logicalH_ * 4);
+        int rc = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), logicalW_ * 4);
         SDL_SetRenderTarget(ren_, nullptr);
         if (rc != 0) {
             logf("shot", "RenderReadPixels(frame) failed: %s", SDL_GetError());
             return;
         }
-        SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(fpix.data(), SCREEN_W, SCREEN_H, 32, SCREEN_W * 4,
+        SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(fpix.data(), logicalW_, logicalH_, 32, logicalW_ * 4,
                                                                SDL_PIXELFORMAT_ABGR8888);
         if (!full) return;
         SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ABGR8888);

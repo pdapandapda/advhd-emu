@@ -2409,6 +2409,24 @@ static int cf_getCurrentInput(lua_State *L)
     lua_pushinteger(L, G->currentInput);
     return 1;
 }
+static int cf_IsDlcInstalled(lua_State *L)
+{
+    int id = optInt(L, 1, 0);
+    bool installed = id <= 0;
+    if (!installed && G && G->res) {
+        std::string tag = "_dlc" + std::to_string(id);
+        for (auto &n : G->res->archiveNames()) {
+            if (n.find(tag) != std::string::npos) { installed = true; break; }
+        }
+    }
+    lua_pushboolean(L, installed);
+    return 1;
+}
+static int cf_SetDLCScene(lua_State *L)
+{
+    (void)L;
+    return 0;
+}
 
 static int saveModeToSlot(int mode, int idx)
 {
@@ -3225,6 +3243,8 @@ static void registerAPI(lua_State *L)
     regFn(L, "LegacyGame__lua_SetSaveComment", cf_SetSaveComment);
     regFn(L, "D3DApp__lua_PostMouseMove", cf_PostMouseMove);
     regFn(L, "D3DApp__lua_getCurrentInput", cf_getCurrentInput);
+    regFn(L, "D3DApp__lua_IsDlcInstalled", cf_IsDlcInstalled);
+    regFn(L, "LegacyGame__lua_setDLCScene", cf_SetDLCScene);
     regFn(L, "CSaveDataManager__lua_FindNewData", cf_FindNewData);
     regFn(L, "CSaveDataManager__lua_GetEnabled", cf_GetEnabled);
     regFn(L, "CSaveDataManager__lua_GetSaveDataDate", cf_GetSaveDataDate);
@@ -3436,28 +3456,71 @@ bool LuaUI::init(ResourceManager &res, const std::string &gameDir, const std::st
     luaL_openlibs(L);
     registerAPI(L);
 
-    // load the script suite (same order as LegacyGame.inc)
-    const char *scripts[] = {
-        "ArcFileName", "GameInfo", "LegacyGame_utf8", "LocalizeInfo", "VariableSize", "VersionInfo",
-        "menu_base", "ui_button", "ui_GaugeBar", "ui_language", "ui_scrollbar",
-        "menu_config", "menu_gallery", "LegacyGame"};
-    for (auto s : scripts) {
+    // Load the script suite.  LegacyGame.lua defines the shared globals
+    // (g_EnableNMS, g_Menu, ...) that the menu scripts depend on at load time,
+    // so it must run before the menus; the remaining files follow the game's
+    // own LegacyGame.inc include order (newer titles add UI_TitleMenu,
+    // NextScene, DLC overrides, ...).
+    auto loadLua = [&](const std::string &s) {
         std::vector<uint8_t> bytes;
-        std::string file = std::string(s) + ".lua";
+        std::string file = s + ".lua";
         if (!res.read(file, ResKind::Script, bytes)) {
-            if (!res.read(std::string(s) + "_utf8.lua", ResKind::Script, bytes)) {
+            if (!res.read(s + "_utf8.lua", ResKind::Script, bytes)) {
                 d_->log("script not found: %s", file.c_str());
-                continue;
+                return;
             }
         }
         std::string err;
-        if (!runChunk(L, s, bytes, err)) {
+        if (!runChunk(L, s.c_str(), bytes, err)) {
             d_->lastError = err;
             d_->ok = false;
             d_->log("LOAD FAIL %s", err.c_str());
         } else if (d_->logOn) {
-            d_->log("loaded script %s (%zu bytes)", s, bytes.size());
+            d_->log("loaded script %s (%zu bytes)", s.c_str(), bytes.size());
         }
+    };
+    std::vector<std::string> chain;
+    const char *meta[] = {"ArcFileName", "GameInfo", "LegacyGame_utf8", "LocalizeInfo",
+                          "VariableSize", "VersionInfo"};
+    for (auto m : meta) chain.push_back(m);
+    chain.push_back("LegacyGame");
+    std::vector<uint8_t> inc;
+    bool haveInc = res.read("LegacyGame.inc", ResKind::Script, inc);
+    if (haveInc) {
+        std::string text((const char *)inc.data(), inc.size());
+        size_t p = 0;
+        while (p < text.size()) {
+            size_t e = text.find('\n', p);
+            if (e == std::string::npos) e = text.size();
+            std::string line = text.substr(p, e - p);
+            p = e + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            size_t c = line.find("--");
+            if (c != std::string::npos) line.resize(c);
+            size_t q1 = line.find('"');
+            size_t q2 = q1 == std::string::npos ? std::string::npos : line.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos) chain.push_back(line.substr(q1 + 1, q2 - q1 - 1));
+        }
+    }
+    if (!haveInc) {
+        const char *fallback[] = {"menu_base", "ui_button", "ui_GaugeBar", "ui_language", "ui_scrollbar",
+                                  "menu_config", "menu_gallery"};
+        for (auto s : fallback) chain.push_back(s);
+        chain.push_back("UI_TitleMenu");
+        chain.push_back("NextScene");
+    }
+    {
+        std::vector<std::string> uniq;
+        for (auto &s : chain) {
+            if (s == "LegacyGame" || s == "LegacyGame_utf8") continue;
+            if (std::find(uniq.begin(), uniq.end(), s) == uniq.end()) uniq.push_back(s);
+        }
+        // load meta + LegacyGame first, then includes in order
+        std::vector<std::string> order;
+        for (auto m : meta) if (std::find(order.begin(), order.end(), m) == order.end()) order.push_back(m);
+        order.push_back("LegacyGame");
+        for (auto &s : uniq) if (std::find(order.begin(), order.end(), s) == order.end()) order.push_back(s);
+        for (auto &s : order) loadLua(s);
     }
     if (!d_->ok) return false;
     // Some LegacyGame builds route right-button-down through the native engine
@@ -3833,6 +3896,15 @@ bool LuaUI::getGlobalBool(const char *name) const
     if (!d_ || !d_->L) return false;
     lua_getglobal(d_->L, name);
     bool v = lua_toboolean(d_->L, -1) != 0;
+    lua_pop(d_->L, 1);
+    return v;
+}
+
+double LuaUI::getGlobalNumber(const char *name, double def) const
+{
+    if (!d_ || !d_->L) return def;
+    lua_getglobal(d_->L, name);
+    double v = lua_isnumber(d_->L, -1) ? lua_tonumber(d_->L, -1) : def;
     lua_pop(d_->L, 1);
     return v;
 }

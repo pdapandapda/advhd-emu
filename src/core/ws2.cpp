@@ -994,7 +994,13 @@ std::string disasmInstr(const Instr &in)
     case 0x28: s += "SoundEffect " + in.s1 + " " + in.s2; break;
     case 0x29: s += "StopSound " + in.s1 + " " + F(in.f1); break;
     case 0x33: s += "SetBackground " + in.s1 + " " + in.s2; break;
+    case 0x34: s += "SetGraphic " + in.s1 + " " + in.s2; break;
     case 0x37: s += "ClearLayer " + in.s1; break;
+    case 0x39: {
+        s += "CharacterImage " + in.s1 + " b=" + std::to_string((int)in.b[0]) + "," + std::to_string((int)in.b[1]) + "," + std::to_string((int)in.b[2]) + " frames=";
+        for (size_t i = 0; i < in.frames.size(); ++i) { if (i) s += ","; s += std::to_string((int)in.frames[i]); }
+        break;
+    }
     case 0x3F: s += "LayersList " + std::to_string(in.names.size()); break;
     case 0x40: s += "SetMask " + in.s1 + " " + in.s2; break;
     case 0x46: s += "MoveBackground " + in.s1 + " mode=" + std::to_string(in.mode) + " " + F(in.f1) + "," + F(in.f2) + "," + F(in.f3) + "," + F(in.f4); break;

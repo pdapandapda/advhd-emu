@@ -148,7 +148,7 @@ void ResourceManager::buildOrder(const std::string &lname, ResKind kind, std::ve
 
     std::vector<std::string> prefs;
     if (kind == ResKind::Script) {
-        prefs = {"advhd.arc", "rio.arc", "rio1.arc", "script2.arc", "script.arc"};
+        prefs = {"advhd2.arc", "advhd.arc", "rio.arc", "rio1.arc", "script2.arc", "script.arc"};
     } else if (kind == ResKind::Graphic) {
         if (startsWith(lname, "sys_")) prefs = {"advhd.arc"};
         else if (startsWith(lname, "efmsk_") || startsWith(lname, "layer")) prefs = {"chip1.arc"};
@@ -168,7 +168,28 @@ void ResourceManager::buildOrder(const std::string &lname, ResKind kind, std::ve
         else if (startsWith(lname, "se")) prefs = {"se.arc", "se1.arc"};
         else prefs = {"voice.arc", "voice1.arc", "se.arc", "sysvoice.arc", "bgm.arc"};
     }
-    for (auto &p : prefs) add(p.c_str());
+    // DLC archives (e.g. Script2_DLC1.arc / Rio_DLC2.arc) override their base
+    // archive.  Add them before the base in descending DLC number order so the
+    // newest DLC wins regardless of alphabetical archive ordering.
+    auto addWithDlc = [&](const std::string &base) {
+        size_t dot = base.rfind('.');
+        std::string stem = dot == std::string::npos ? base : base.substr(0, dot);
+        std::vector<std::pair<int, std::string>> dlcs;
+        for (auto &up : archives_) {
+            const std::string &n = up->baseName();
+            if (n.size() <= stem.size() || n.compare(0, stem.size(), stem) != 0) continue;
+            if (n.compare(stem.size(), 4, "_dlc") != 0) continue;
+            int idx = atoi(n.c_str() + stem.size() + 4);
+            dlcs.push_back({idx, n});
+        }
+        std::sort(dlcs.begin(), dlcs.end(), [](const auto &a, const auto &b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second > b.second;
+        });
+        for (auto &d : dlcs) add(d.second.c_str());
+        add(base.c_str());
+    };
+    for (auto &p : prefs) addWithDlc(p);
     // fallback: everything else, original arc name order first (advhd, rio, rio1 ...)
     for (auto &up : archives_) {
         const ArcArchive *a = up.get();

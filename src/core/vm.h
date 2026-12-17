@@ -53,6 +53,7 @@ struct LayerState {
     std::string name;
     std::string image;   // resource name as written in the script (upper case)
     std::string mask;
+    std::vector<uint16_t> frames; // 0x39 CharacterImage: visible PNA record ids
     bool visible = false;
     float x = 0, y = 0, z = 0;   // offset from screen centre (pixels)
     float sx = 1, sy = 1;        // scale

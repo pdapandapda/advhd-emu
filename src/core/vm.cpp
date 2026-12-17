@@ -19,6 +19,12 @@ std::string cleanMessageText(const std::string &in)
             if (c == 'K' || c == 'P' || c == 'N') { i += 2; continue; }
             if (c == '%') { out.push_back('%'); i += 2; continue; }
         }
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            char c = in[i + 1];
+            if (c == 'n') { out.push_back('\n'); i += 2; continue; }
+            if (c == 'r') { i += 2; continue; }
+            if (c == '\\') { out.push_back('\\'); i += 2; continue; }
+        }
         out.push_back(in[i++]);
     }
     while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r')) out.pop_back();
@@ -583,7 +589,8 @@ void Game::dispatch(const Instr &in)
     }
 
     // ---- layers / graphics ------------------------------------------------
-    case 0x33: {   // SetBackground
+    case 0x33:     // SetBackground
+    case 0x34: {   // SetGraphic (character/event PNA or image on a layer)
         LayerState &L = layer(in.s1);
         L.image = upperAscii(in.s2);
         L.visible = true;
@@ -591,11 +598,12 @@ void Game::dispatch(const Instr &in)
         L.sx = L.sy = 1;
         L.rot = 0;
         L.alpha = 1;
+        L.frames.clear();
         for (int i = 0; i < 4; ++i) L.p[i] = 1.f;
         L.mask.clear();
         L.anims.clear();
         L.drafts.clear();
-        if (overlayVisible_ && (!overlayTrans_ || overlayDur_ <= 0 || clock_ >= overlayStart_ + overlayDur_)) {
+        if (in.op == 0x33 && overlayVisible_ && (!overlayTrans_ || overlayDur_ <= 0 || clock_ >= overlayStart_ + overlayDur_)) {
             overlayVisible_ = false;
             overlayPending_ = false;
         }
@@ -658,8 +666,17 @@ void Game::dispatch(const Instr &in)
         }
         break;
     }
-    case 0x39:     // DisplayCharacterImage (PNA frames, unused by this game's scenes)
+    case 0x39: {   // DisplayCharacterImage: select PNA sublayers for a layer
+        auto it = layerIndex_.find(in.s1);
+        if (it != layerIndex_.end()) {
+            LayerState &L = layers_[it->second];
+            for (uint16_t id : in.frames) {
+                if (std::find(L.frames.begin(), L.frames.end(), id) == L.frames.end())
+                    L.frames.push_back(id);
+            }
+        }
         break;
+    }
     case 0x40: {   // SetMask
         auto it = layerIndex_.find(in.s1);
         if (it != layerIndex_.end()) layers_[it->second].mask = upperAscii(in.s2);
@@ -907,8 +924,6 @@ void Game::dispatch(const Instr &in)
         }
         break;
     }
-    case 0x34:
-        break;
     case 0x3B:
     case 0x3D:
     case 0x3E:
@@ -1055,7 +1070,12 @@ bool Game::saveState(std::string &out) const
         char buf[160];
         snprintf(buf, sizeof(buf), "|%d|%.4f|%.4f|%.5f|%.5f|%.3f|%.5f",
                  L.visible ? 1 : 0, L.x, L.y, L.sx, L.sy, L.rot, L.alpha);
-        out += "layer=" + escField(L.name) + "|" + escField(L.image) + "|" + escField(L.mask) + buf + "\n";
+        out += "layer=" + escField(L.name) + "|" + escField(L.image) + "|" + escField(L.mask) + buf;
+        if (!L.frames.empty()) {
+            out += "|";
+            for (size_t i = 0; i < L.frames.size(); ++i) { if (i) out += ","; out += std::to_string(L.frames[i]); }
+        }
+        out += "\n";
     }
     for (auto &kv : flags_)
         out += "flag=" + std::to_string(kv.first) + ":" + std::to_string(kv.second ? 1 : 0) + "\n";
@@ -1131,6 +1151,11 @@ bool Game::loadState(const std::string &data, std::string &err)
             L.alpha = (float)atof(f[9].c_str());
             L.p[0] = L.p[1] = L.p[2] = 1.f;
             L.p[3] = L.alpha;
+            if (f.size() > 10 && !f[10].empty()) {
+                for (auto &tok : splitChar(f[10], ',')) {
+                    if (!tok.empty()) L.frames.push_back((uint16_t)atoi(tok.c_str()));
+                }
+            }
             nlayers.push_back(L);
         } else if (k == "flag") {
             size_t c = v.find(':');
