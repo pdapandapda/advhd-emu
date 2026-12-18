@@ -8,6 +8,7 @@
 
 #include <SDL_image.h>
 #include <SDL_ttf.h>
+#include <iconv.h>
 
 extern "C" {
 #include "lua.h"
@@ -91,6 +92,8 @@ struct SubLayer {
     std::vector<Effect> effects;
 };
 
+struct AnimKey { float frame = 0.f, time = 0.f; int flag = 0; };
+
 struct Layer {
     std::string key;
     int type = LAYER_STD;
@@ -129,6 +132,9 @@ struct Layer {
     bool isThumbnail = false;
     // movie placeholder
     std::string movieFile;
+    // lightweight animation registration (setAnimation / startAnimation / stopAnimation)
+    std::unordered_map<std::string, std::vector<AnimKey>> animDefs;
+    std::unordered_map<std::string, double> animPlaying;
 };
 
 struct Transition {
@@ -205,6 +211,11 @@ struct LuaUIImpl {
     std::unordered_map<std::string, int> registry;
     bool registryDirty = false;
     int lastSavedSlot = -1; // most recent in-process save (NEW badge tie-break)
+    std::string saveComment; // SetSaveComment value for the next save
+    bool saveCommentSet = false;
+    bool pendingPostMouseMove = false;
+    double lastMouseMoveAt = -1e9;
+    int cursorType = 0;
     bool scriptSelectActive = false; // Lua select window currently on screen
     std::vector<std::string> selectTexts; // current choice labels (select window)
     std::vector<std::string> logLines;
@@ -1626,10 +1637,96 @@ static int ll_clearText(lua_State *L)
 }
 static int ll_updateTextColor(lua_State *L)
 {
+    // Invalidate cached text textures for this layer (changeColor updates the
+    // layer colour directly; this makes the next draw pick it up).
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (!l) return 0;
+    std::string prefix = l->key + "|";
+    for (auto it = G->textTex.begin(); it != G->textTex.end();) {
+        if (it->first.rfind(prefix, 0) == 0) {
+            if (it->second) SDL_DestroyTexture(it->second);
+            it = G->textTex.erase(it);
+        } else ++it;
+    }
     return 0;
 }
 static int ll_noop(lua_State *L)
 {
+    return 0;
+}
+static int ll_setAnimation(lua_State *L)
+{
+    // setAnimation(setName, key, animName, frame, time, flag)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (!l) return 0;
+    const char *name = optStr(L, 4);
+    AnimKey k;
+    k.frame = (float)optNum(L, 5, 0);
+    k.time = (float)optNum(L, 6, 0);
+    k.flag = optInt(L, 7, 0);
+    l->animDefs[name].push_back(k);
+    return 0;
+}
+static int ll_startAnimation(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (!l) return 0;
+    const char *name = optStr(L, 4);
+    l->animPlaying[name] = G->now;
+    return 0;
+}
+static int ll_stopAnimation(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (!l) return 0;
+    l->animPlaying.erase(optStr(L, 4));
+    return 0;
+}
+static int ll_isAnimation(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    bool playing = l && l->animPlaying.find(optStr(L, 4)) != l->animPlaying.end();
+    lua_pushboolean(L, playing);
+    return 1;
+}
+static int ll_getAnimationState(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    const char *name = optStr(L, 4);
+    bool playing = l && l->animPlaying.find(name) != l->animPlaying.end();
+    if (!playing) { lua_pushboolean(L, 0); return 1; }
+    double t0 = l->animPlaying[name];
+    // state = 1 while playing, 0 once the keyframe list has finished (last
+    // keyframe flag == 0 marks the end; flag != 0 loops)
+    bool done = false;
+    auto it = l->animDefs.find(name);
+    if (it != l->animDefs.end() && !it->second.empty()) {
+        const auto &keys = it->second;
+        float lastT = keys.back().time;
+        bool loop = (keys.back().flag != 0);
+        if (!loop && G->now - t0 >= lastT && lastT > 0.f) done = true;
+    }
+    if (done) { l->animPlaying.erase(name); lua_pushboolean(L, 0); }
+    else lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_getLayerSize(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    lua_pushnumber(L, l ? l->w : 0.f);
+    lua_pushnumber(L, l ? l->h : 0.f);
+    return 2;
+}
+static int ll_stopLogVoice(lua_State *L)
+{
+    if (G->cb.onSoundStop) G->cb.onSoundStop("voice", "voice");
     return 0;
 }
 static int ll_getScreenAspect(lua_State *L)
@@ -1852,7 +1949,7 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
         (void)it;
     }
     int wrapW = l->w >= 32.f ? (int)l->w : 1800;
-    std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + l->fontName + "|" + std::to_string(wrapW);
+    std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + std::to_string(l->edgeARGB) + "|" + l->fontName + "|" + std::to_string(wrapW);
     SDL_Texture *t = nullptr;
     auto it = textTex.find(key);
     if (it != textTex.end()) t = it->second;
@@ -2147,8 +2244,18 @@ static int ac_GetCursorPos(lua_State *L)
     lua_pushnumber(L, G->mouseY);
     return 2;
 }
-static int ac_SetCursor(lua_State *L) { return 0; }
-static int ac_IsMove(lua_State *L) { lua_pushboolean(L, 0); return 1; }
+static int ac_SetCursor(lua_State *L)
+{
+    G->cursorType = optInt(L, 2, 0);
+    return 0;
+}
+static int ac_IsMove(lua_State *L)
+{
+    // true while the mouse is actively moving (scripts use this to suppress
+    // gestures right after cursor motion)
+    lua_pushboolean(L, (G->now - G->lastMouseMoveAt) < 0.05);
+    return 1;
+}
 static int ac_AutoCursor(lua_State *L) { return 0; }
 static int ac_new(lua_State *L)
 {
@@ -2343,6 +2450,14 @@ static int fi_changeColor(lua_State *L)
             l->textColor[2] = (c & 0xFF) / 255.f;
             l->textColor[3] = ((c >> 24) & 0xFF) / 255.f;
         }
+        if (lua_isnumber(L, 5)) {
+            uint32_t e = (uint32_t)lua_tointeger(L, 5);
+            l->edgeARGB = e;
+            l->textEdge[0] = ((e >> 16) & 0xFF) / 255.f;
+            l->textEdge[1] = ((e >> 8) & 0xFF) / 255.f;
+            l->textEdge[2] = (e & 0xFF) / 255.f;
+            l->textEdge[3] = ((e >> 24) & 0xFF) / 255.f;
+        }
     }
     auto it = G->fontInfo.find(std::string(setName) + "/" + key);
     if (it != G->fontInfo.end() && lua_isnumber(L, 4)) it->second.color = (uint32_t)lua_tointeger(L, 4);
@@ -2509,6 +2624,49 @@ static int cf_GetGameSpeed(lua_State *L)
     lua_pushnumber(L, 1.0);
     return 1;
 }
+static bool convIconv(const std::string &in, const char *from, const char *to, std::string &out)
+{
+    iconv_t cd = iconv_open(to, from);
+    if (cd == (iconv_t)-1) return false;
+    out.clear();
+    std::vector<char> buf(4096);
+    char *ip = const_cast<char *>(in.data());
+    size_t il = in.size();
+    bool ok = true;
+    while (il > 0) {
+        char *op = buf.data();
+        size_t ol = buf.size();
+        size_t r = iconv(cd, &ip, &il, &op, &ol);
+        out.append(buf.data(), buf.size() - ol);
+        if (r == (size_t)-1) {
+            if (errno == E2BIG) continue;
+            ok = false;
+            break;
+        }
+    }
+    iconv_close(cd);
+    return ok;
+}
+static int cf_MyConvSjisToUtf8(lua_State *L)
+{
+    size_t n = 0;
+    const char *s = luaL_checklstring(L, 1, &n);
+    std::string out;
+    if (!convIconv(std::string(s, n), "CP932", "UTF-8", out))
+        out.assign(s, n);
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+static int cf_MyConvUtf8ToSjis(lua_State *L)
+{
+    size_t n = 0;
+    const char *s = luaL_checklstring(L, 1, &n);
+    std::string out;
+    if (!convIconv(std::string(s, n), "UTF-8", "CP932", out))
+        out.assign(s, n);
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
 static int cf_MyConvPassthrough(lua_State *L)
 {
     // The script strings are already Unicode; keep the input unchanged.
@@ -2561,8 +2719,20 @@ static int cf_SelectItem(lua_State *L)
     return 0;
 }
 static int cf_SetLoadProc(lua_State *L) { return 0; }
-static int cf_SetSaveComment(lua_State *L) { return 0; }
-static int cf_PostMouseMove(lua_State *L) { return 0; }
+static int cf_SetSaveComment(lua_State *L)
+{
+    const char *c = optStr(L, 1);
+    G->saveComment = c ? c : "";
+    G->saveCommentSet = true;
+    return 0;
+}
+static int cf_PostMouseMove(lua_State *L)
+{
+    // g_refreshCursor path: re-dispatch a mouse-move to the script on the next
+    // update tick so hover state follows the current cursor position.
+    G->pendingPostMouseMove = true;
+    return 0;
+}
 static int cf_getCurrentInput(lua_State *L)
 {
     lua_pushinteger(L, G->currentInput);
@@ -3089,7 +3259,6 @@ static const luaL_Reg kLayersMethods[] = {
     {"setLogTextEnd", ll_noop0},
     {"setSnap2", ll_setSnap},
     {"hitTestLogLayerText", ll_logHitText},
-    {"stopLogVoice", ll_noop},
     {"startLogVoice", ll_noop},
     {"getIndexLogLayerText", ll_logIndexByIdx},
     {"getLogTextRectIndex", ll_logRectByIdx},
@@ -3128,21 +3297,22 @@ static const luaL_Reg kLayersMethods[] = {
     {"effectText", ll_setText},
     {"clearText", ll_clearText},
     {"updateTextColor", ll_updateTextColor},
+    {"setAnimation", ll_setAnimation},
+    {"startAnimation", ll_startAnimation},
+    {"stopAnimation", ll_stopAnimation},
+    {"isAnimation", ll_isAnimation},
+    {"getAnimationState", ll_getAnimationState},
+    {"getLayerSize", ll_getLayerSize},
+    {"stopLogVoice", ll_stopLogVoice},
     {"onGameSpeedChanged", ll_onGameSpeedChanged},
     {"getScreenAspect", ll_getScreenAspect},
     // no-ops that scripts call for animation / misc features
-    {"setAnimation", ll_noop},
-    {"startAnimation", ll_noop},
-    {"stopAnimation", ll_noop},
     {"setCallback", ll_noop},
     {"setClipLayer", ll_noop},
     {"setCameraLayer", ll_noop},
     {"setBlurCount", ll_noop},
     {"l2d_setRandomAnim", ll_noop},
     {"getSubLayerEffect", ll_noop0},
-    {"isAnimation", ll_noop0},
-    {"getAnimationState", ll_noop0},
-    {"getLayerSize", ll_noop0},
     {nullptr, nullptr}};
 
 static const luaL_Reg kAutoCursorMethods[] = {
@@ -3440,8 +3610,8 @@ static void registerAPI(lua_State *L)
     regFn(L, "LegacyGame__lua_NeedPreview", cf_RequestPreview);
     regFn(L, "LegacyGame__lua_NeedShell", cf_RequestShell);
     regFn(L, "LegacyGame__lua_NeedVolumeUpdate", cf_RequestVolumeUpdate);
-    regFn(L, "MyConv__lua_sjistoutf8", cf_MyConvPassthrough);
-    regFn(L, "MyConv__lua_utf8tosjis", cf_MyConvPassthrough);
+    regFn(L, "MyConv__lua_sjistoutf8", cf_MyConvSjisToUtf8);
+    regFn(L, "MyConv__lua_utf8tosjis", cf_MyConvUtf8ToSjis);
     regFn(L, "LegacyGame__lua_SelectItem", cf_SelectItem);
     regFn(L, "LegacyGame__lua_SetLoadProc", cf_SetLoadProc);
     regFn(L, "LegacyGame__lua_SetSaveComment", cf_SetSaveComment);
@@ -3790,6 +3960,10 @@ void LuaUI::update(double dt)
 {
     if (!d_ || !d_->L) return;
     d_->now += dt;
+    if (d_->pendingPostMouseMove) {
+        d_->pendingPostMouseMove = false;
+        onMouseMove(d_->mouseX, d_->mouseY);
+    }
     d_->tickEffects(dt);
     d_->tickTransitions(dt);
     // Per-frame script update: the native engine calls addFrame(setName, deltaMs)
@@ -3877,6 +4051,7 @@ bool LuaUI::onMouseMove(int x, int y)
     if (!d_ || !d_->L) return false;
     d_->mouseX = x;
     d_->mouseY = y;
+    d_->lastMouseMoveAt = d_->now;
     if (!d_->initialized) return false;
     LayerSet *ts = d_->inputSet();
     if (!ts) return d_->paused;
@@ -4019,6 +4194,16 @@ void LuaUI::setLastSavedSlot(int slot)
 bool LuaUI::scriptSelectActive() const
 {
     return d_ && d_->scriptSelectActive;
+}
+
+std::string LuaUI::saveComment() const
+{
+    return (d_ && d_->saveCommentSet) ? d_->saveComment : std::string();
+}
+
+void LuaUI::clearSaveComment()
+{
+    if (d_) { d_->saveComment.clear(); d_->saveCommentSet = false; }
 }
 
 bool LuaUI::startSelectMenu(const std::vector<std::string> &texts)

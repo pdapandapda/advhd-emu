@@ -2534,7 +2534,12 @@ bool Host::doSaveSlot(int slot)
     std::string sp = slotSavePath(dataDir_, slot);
     uint32_t off = game_.currentOff();
     if (off == 0xFFFFFFFFu) off = 0;
-    if (!nativesave::writeSave(sp, state, game_.msgText(), game_.currentScript(), off, nativesave::nowTick())) {
+    // Script-provided comment (LegacyGame__lua_SetSaveComment) overrides the
+    // raw message text as the slot summary when present.
+    std::string summary = game_.msgText();
+    std::string cmt = luaUi_.saveComment();
+    if (!cmt.empty()) summary = cmt;
+    if (!nativesave::writeSave(sp, state, summary, game_.currentScript(), off, nativesave::nowTick())) {
         toast("写入存档失败");
         logf("save", "failed to write %s", sp.c_str());
         return false;
@@ -2550,8 +2555,9 @@ bool Host::doSaveSlot(int slot)
             SDL_FreeSurface(surf);
         }
     }
-    nativesave::writeSave(resumeSavePath(dataDir_), state, game_.msgText(), game_.currentScript(), off,
+    nativesave::writeSave(resumeSavePath(dataDir_), state, summary, game_.currentScript(), off,
                           nativesave::nowTick());
+    luaUi_.clearSaveComment();
     pendingShot_.clear();
     pendingShotW_ = pendingShotH_ = 0;
     luaUi_.setLastSavedSlot(slot);

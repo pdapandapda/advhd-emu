@@ -71,6 +71,9 @@ public:
     bool hasGlobal(const char *name) const;
     // Remember the slot written by the last save (FindNewData tie-break).
     void setLastSavedSlot(int slot);
+    // Script-provided save comment (LegacyGame__lua_SetSaveComment).
+    std::string saveComment() const;
+    void clearSaveComment();
     bool callVoid(const char *name);
     bool callMenuWindowMethod(const char *method);
     bool callInt(const char *name, int a);
