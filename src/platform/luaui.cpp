@@ -2061,8 +2061,11 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     // legacygame.lua) are full-width rows; the native text layer centers the
     // string horizontally and vertically inside the row box.
     if (lowerAscii(l->key).rfind("seltxt", 0) == 0 && l->w > 0.f && l->h > 0.f) {
+        // The script positions SelTxtNNN at (barY + 32) inside the 1920x122
+        // Sys_Select bar; centre the label horizontally in the row and
+        // vertically on the bar art itself (bar centre = layer y - 32 + 61).
         dst.x = (int)(ox + (l->w * scx - dst.w) * 0.5f);
-        dst.y = (int)(oy + (l->h * scy - dst.h) * 0.5f);
+        dst.y = (int)(oy - 32.f * scy + (l->h * scy - dst.h) * 0.5f);
     }
     Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
     // Edge colour outline (script edgeColor): 1..3 px depending on font size.
@@ -2546,7 +2549,8 @@ static int fi_add(lua_State *L)
     fi.name = name;
     fi.size = size;
     fi.frame = frame;
-    uint32_t col = 0xFFFFFFFF, edge = 0xFF000000;
+    // script colours are RGBA packed (0xRRGGBBAA)
+    uint32_t col = 0xFFFFFFFF, edge = 0x000000FF;
     if (lua_isnumber(L, 8) && lua_tointeger(L, 8) > 1) col = (uint32_t)lua_tointeger(L, 8);
     if (lua_isnumber(L, 9) && lua_tointeger(L, 9) > 1) edge = (uint32_t)lua_tointeger(L, 9);
     fi.color = col;
@@ -2554,12 +2558,25 @@ static int fi_add(lua_State *L)
     fi.a = (float)optNum(L, 10, 1.0);
     fi.b = (float)optNum(L, 11, 1.0);
     G->fontInfo[std::string(setName) + "/" + key] = fi;
-    // also apply to existing text layer
+    // Apply the style to the text layer too: the native button font descriptor
+    // owns font, size, frame, colour and edge for the label.
     LayerSet *s = G->getSet(setName);
     Layer *l = G->findLayer(s, key);
     if (l) {
-        if (l->fontName.empty()) l->fontName = fi.name;
-        if (l->fontSize <= 0) l->fontSize = fi.size;
+        l->fontName = fi.name;
+        if (fi.size > 0) l->fontSize = fi.size;
+        l->textFrame = fi.frame;
+        l->textARGB = fi.color;
+        l->edgeARGB = fi.edge;
+        l->textColor[0] = ((fi.color >> 24) & 0xFF) / 255.f;
+        l->textColor[1] = ((fi.color >> 16) & 0xFF) / 255.f;
+        l->textColor[2] = ((fi.color >> 8) & 0xFF) / 255.f;
+        l->textColor[3] = (fi.color & 0xFF) / 255.f;
+        l->textEdge[0] = ((fi.edge >> 24) & 0xFF) / 255.f;
+        l->textEdge[1] = ((fi.edge >> 16) & 0xFF) / 255.f;
+        l->textEdge[2] = ((fi.edge >> 8) & 0xFF) / 255.f;
+        l->textEdge[3] = (fi.edge & 0xFF) / 255.f;
+        l->textHasColor = true;
     }
     return 0;
 }
@@ -4381,12 +4398,10 @@ bool LuaUI::startSelectMenu(const std::vector<std::string> &texts)
         LayerSet *s = d_->getSet("system");
         Layer *l = s ? d_->findLayer(s, key.c_str()) : nullptr;
         if (l && l->isText) {
+            // Keep the style configured by the script's CLegacyFontInfo.add
+            // (font/size/colour/edge); only the label text comes from ShowChoice.
             l->text = texts[i];
-            if (l->fontSize <= 0) l->fontSize = 38;
-            l->textARGB = 0xFFFFFFFF;
-            l->textColor[0] = l->textColor[1] = l->textColor[2] = l->textColor[3] = 1.f;
-            l->textHasColor = true;
-            l->textScale = 1.f;
+            if (l->fontSize <= 0) l->fontSize = 20;
             l->visible = true;
         }
     }
