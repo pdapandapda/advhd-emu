@@ -118,7 +118,8 @@ struct Layer {
     float textScale = 1.f;
     int textFrame = 0;
     float textMargin = 0.f;
-    uint32_t textARGB = 0xFFFFFFFF, edgeARGB = 0xFF000000;
+    // Internal text colors use the script's RGBA packing (0xRRGGBBAA).
+    uint32_t textARGB = 0xFFFFFFFF, edgeARGB = 0x000000FF;
     bool textHasColor = false;
     std::vector<Effect> effects;
     // LAYER PARAM_RECT: visible sub-rect (local coords) used as a viewport
@@ -556,7 +557,8 @@ struct LuaUIImpl {
     void drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy, float alpha, float scx, float scy);
     void drawText(Layer *l, float ox, float oy, float alpha, float scx, float scy);
     TTF_Font *getFont(int px);
-    SDL_Texture *renderTextTexture(const std::string &text, int px, uint32_t argb, int wrapW = 1800);
+    SDL_Texture *renderTextTexture(const std::string &text, int px, uint32_t rgba, int wrapW = 1800);
+    SDL_Texture *renderTextTextureOutlined(const std::string &text, int px, uint32_t rgba, int wrapW, int outline);
     struct LogRow { int index; float x, y, w, h; };
     int logLineHeight(const std::string &text, int px, int wrapW);
     std::vector<LogRow> logRows(Layer *l);
@@ -1607,10 +1609,11 @@ static int ll_setText(lua_State *L)
     uint32_t c1 = getColor(9, 0xFFFFFFFF, l->textColor);
     if (lua_isnumber(L, 9) && lua_tointeger(L, 9) > 1) {
         uint32_t c = (uint32_t)lua_tointeger(L, 9);
-        l->textColor[0] = ((c >> 16) & 0xFF) / 255.f;
-        l->textColor[1] = ((c >> 8) & 0xFF) / 255.f;
-        l->textColor[2] = (c & 0xFF) / 255.f;
-        l->textColor[3] = ((c >> 24) & 0xFF) / 255.f;
+        // script color literals are 0xRRGGBBAA
+        l->textColor[0] = ((c >> 24) & 0xFF) / 255.f;
+        l->textColor[1] = ((c >> 16) & 0xFF) / 255.f;
+        l->textColor[2] = ((c >> 8) & 0xFF) / 255.f;
+        l->textColor[3] = (c & 0xFF) / 255.f;
     }
     l->textHasColor = lua_isnumber(L, 9) || lua_istable(L, 9);
     l->textARGB = c1;
@@ -1618,12 +1621,12 @@ static int ll_setText(lua_State *L)
         long long v = lua_tointeger(L, 10);
         if (v > 1) {
             l->edgeARGB = (uint32_t)v;
-            l->textEdge[0] = ((l->edgeARGB >> 16) & 0xFF) / 255.f;
-            l->textEdge[1] = ((l->edgeARGB >> 8) & 0xFF) / 255.f;
-            l->textEdge[2] = (l->edgeARGB & 0xFF) / 255.f;
-            l->textEdge[3] = ((l->edgeARGB >> 24) & 0xFF) / 255.f;
+            l->textEdge[0] = ((l->edgeARGB >> 24) & 0xFF) / 255.f;
+            l->textEdge[1] = ((l->edgeARGB >> 16) & 0xFF) / 255.f;
+            l->textEdge[2] = ((l->edgeARGB >> 8) & 0xFF) / 255.f;
+            l->textEdge[3] = (l->edgeARGB & 0xFF) / 255.f;
         } else {
-            l->edgeARGB = 0xFF000000;
+            l->edgeARGB = 0x000000FF;
         }
     }
     double sc = optNum(L, 11, 1.0);
@@ -1833,12 +1836,10 @@ TTF_Font *LuaUIImpl::getFont(int px)
     return f;
 }
 
-SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32_t argb, int wrapW)
+// strip AdvHD markup tokens like %XS64, %XE, %LC (kept as one helper so the
+// fill and outline passes always render identical glyph runs)
+static std::string cleanTextForRender(const std::string &raw)
 {
-    // strip AdvHD markup tokens like %XS64, %XE, %LC, \n handled as newline
-    std::string text;
-    int curSize = px;
-    std::vector<std::pair<int, std::string>> lines; // not supporting per-span size; flatten
     std::string clean;
     for (size_t i = 0; i < raw.size();) {
         if (raw[i] == '%' && i + 1 < raw.size()) {
@@ -1851,14 +1852,7 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
                     i = j;
                     continue;
                 } else if (t == 'E' || t == 'C' || t == 'L' || t == 'R' || t == 'G' || t == 'K') {
-                    // two letter token %XE etc.
                     i += 3;
-                    if (t == 'L' || t == 'R' || t == 'C') {
-                        // alignment token followed by one char? just skip token
-                        if (i < raw.size() && raw[i] != '%' && raw[i] != '\n' && !(raw[i] >= '0' && raw[i] <= '9')) {
-                            // likely alignment marker char like 'L','R','C'
-                        }
-                    }
                     continue;
                 }
             }
@@ -1866,17 +1860,55 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
         }
         clean.push_back(raw[i++]);
     }
+    return clean;
+}
+
+SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32_t rgba, int wrapW)
+{
+    std::string clean = cleanTextForRender(raw);
     if (clean.empty()) return nullptr;
-    TTF_Font *f = getFont(curSize);
+    TTF_Font *f = getFont(px);
     if (!f) return nullptr;
     SDL_Color col;
-    col.r = (argb >> 16) & 0xFF;
-    col.g = (argb >> 8) & 0xFF;
-    col.b = argb & 0xFF;
-    col.a = (argb >> 24) & 0xFF;
+    col.r = (rgba >> 24) & 0xFF;
+    col.g = (rgba >> 16) & 0xFF;
+    col.b = (rgba >> 8) & 0xFF;
+    col.a = rgba & 0xFF;
     if (col.a == 0) col.a = 255;
     if (wrapW < 32) wrapW = 1800;
     SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+    if (!surf) return nullptr;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
+    SDL_FreeSurface(surf);
+    if (t) {
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+#endif
+    }
+    return t;
+}
+
+// Glyph outline pass: same text rendered with TTF's outline thickness in the
+// edge colour; the fill pass is then drawn on top.  SDL_ttf draws the outline
+// in the foreground colour, so the two passes together give the native
+// "fill + edge colour" look (instead of the old hard offset drop shadow).
+SDL_Texture *LuaUIImpl::renderTextTextureOutlined(const std::string &raw, int px, uint32_t rgba, int wrapW, int outline)
+{
+    std::string clean = cleanTextForRender(raw);
+    if (clean.empty()) return nullptr;
+    TTF_Font *f = getFont(px);
+    if (!f) return nullptr;
+    SDL_Color col;
+    col.r = (rgba >> 24) & 0xFF;
+    col.g = (rgba >> 16) & 0xFF;
+    col.b = (rgba >> 8) & 0xFF;
+    col.a = rgba & 0xFF;
+    if (col.a == 0) col.a = 255;
+    if (wrapW < 32) wrapW = 1800;
+    TTF_SetFontOutline(f, outline);
+    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+    TTF_SetFontOutline(f, 0);
     if (!surf) return nullptr;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
     SDL_FreeSurface(surf);
@@ -1939,6 +1971,7 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
     int wrapW = l->w >= 32.f ? (int)l->w : 1800;
     int gap = (int)(l->textMargin * px);
     uint32_t argb = l->textARGB;
+    int out = std::max(1, std::min(3, px / 16));
     SDL_Rect oldClip;
     SDL_bool hadClip = SDL_RenderIsClipEnabled(ren);
     SDL_RenderGetClipRect(ren, &oldClip);
@@ -1950,7 +1983,7 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
     for (size_t i = 0; i < logLines.size(); ++i) {
         int h = logLineHeight(logLines[i], px, wrapW);
         if (y + h > oy && y < bottom) {
-            std::string key = "log|" + std::to_string(px) + "|" + std::to_string(wrapW) + "|" + logLines[i];
+            std::string key = "log|" + std::to_string(px) + "|" + std::to_string(wrapW) + "|" + std::to_string(argb) + "|" + std::to_string(l->edgeARGB) + "|" + logLines[i];
             SDL_Texture *t = nullptr;
             auto it = textTex.find(key);
             if (it != textTex.end()) t = it->second;
@@ -1966,11 +1999,27 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
                 dst.y = (int)y;
                 dst.w = (int)(tw * l->textScale * scx);
                 dst.h = (int)(th * l->textScale * scy);
-                SDL_Rect sh{dst.x + 2, dst.y + 2, dst.w, dst.h};
-                SDL_SetTextureColorMod(t, 0, 0, 0);
-                SDL_SetTextureAlphaMod(t, (Uint8)(a * 0.75f));
-                SDL_RenderCopy(ren, t, nullptr, &sh);
-                SDL_SetTextureColorMod(t, 255, 255, 255);
+                if ((l->edgeARGB & 0xFF) > 0) {
+                    std::string ekey = key + "|E" + std::to_string(out);
+                    SDL_Texture *et = nullptr;
+                    auto eit = textTex.find(ekey);
+                    if (eit != textTex.end()) et = eit->second;
+                    else {
+                        et = renderTextTextureOutlined(logLines[i], px, l->edgeARGB, wrapW, out);
+                        if (et) textTex[ekey] = et;
+                    }
+                    if (et) {
+                        int ew = 0, eh = 0;
+                        SDL_QueryTexture(et, nullptr, nullptr, &ew, &eh);
+                        SDL_Rect edst;
+                        edst.x = (int)(dst.x - out * l->textScale * scx);
+                        edst.y = (int)(dst.y - out * l->textScale * scy);
+                        edst.w = (int)(ew * l->textScale * scx);
+                        edst.h = (int)(eh * l->textScale * scy);
+                        SDL_SetTextureAlphaMod(et, a);
+                        SDL_RenderCopy(ren, et, nullptr, &edst);
+                    }
+                }
                 SDL_SetTextureAlphaMod(t, a);
                 SDL_RenderCopy(ren, t, nullptr, &dst);
             }
@@ -1990,18 +2039,14 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     }
     if (l->text.empty()) return;
     uint32_t argb = l->textARGB;
-    if (!l->textHasColor) {
-        // look up font info
-        auto it = fontInfo.find(""); // not used
-        (void)it;
-    }
+    int px = l->fontSize > 0 ? l->fontSize : 32;
     int wrapW = l->w >= 32.f ? (int)l->w : 1800;
     std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + std::to_string(l->edgeARGB) + "|" + l->fontName + "|" + std::to_string(wrapW);
     SDL_Texture *t = nullptr;
     auto it = textTex.find(key);
     if (it != textTex.end()) t = it->second;
     if (!t) {
-        t = renderTextTexture(l->text, l->fontSize > 0 ? l->fontSize : 32, argb, wrapW);
+        t = renderTextTexture(l->text, px, argb, wrapW);
         if (t) textTex[key] = t;
         else return;
     }
@@ -2020,12 +2065,29 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
         dst.y = (int)(oy + (l->h * scy - dst.h) * 0.5f);
     }
     Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
-    // soft drop shadow for readability
-    SDL_Rect sh{dst.x + 2, dst.y + 2, dst.w, dst.h};
-    SDL_SetTextureColorMod(t, 0, 0, 0);
-    SDL_SetTextureAlphaMod(t, (Uint8)(a * 0.75f));
-    SDL_RenderCopy(ren, t, nullptr, &sh);
-    SDL_SetTextureColorMod(t, 255, 255, 255);
+    // Edge colour outline (script edgeColor): 1..3 px depending on font size.
+    int out = std::max(1, std::min(3, px / 16));
+    if ((l->edgeARGB & 0xFF) > 0) {
+        std::string ekey = key + "|E" + std::to_string(out);
+        SDL_Texture *et = nullptr;
+        auto eit = textTex.find(ekey);
+        if (eit != textTex.end()) et = eit->second;
+        if (!et) {
+            et = renderTextTextureOutlined(l->text, px, l->edgeARGB, wrapW, out);
+            if (et) textTex[ekey] = et;
+        }
+        if (et) {
+            int ew = 0, eh = 0;
+            SDL_QueryTexture(et, nullptr, nullptr, &ew, &eh);
+            SDL_Rect edst;
+            edst.x = (int)(dst.x - out * l->textScale * scx);
+            edst.y = (int)(dst.y - out * l->textScale * scy);
+            edst.w = (int)(ew * l->textScale * scx);
+            edst.h = (int)(eh * l->textScale * scy);
+            SDL_SetTextureAlphaMod(et, a);
+            SDL_RenderCopy(ren, et, nullptr, &edst);
+        }
+    }
     SDL_SetTextureAlphaMod(t, a);
     SDL_RenderCopy(ren, t, nullptr, &dst);
 }
@@ -2520,18 +2582,18 @@ static int fi_changeColor(lua_State *L)
             uint32_t c = (uint32_t)lua_tointeger(L, 4);
             l->textARGB = c;
             l->textHasColor = true;
-            l->textColor[0] = ((c >> 16) & 0xFF) / 255.f;
-            l->textColor[1] = ((c >> 8) & 0xFF) / 255.f;
-            l->textColor[2] = (c & 0xFF) / 255.f;
-            l->textColor[3] = ((c >> 24) & 0xFF) / 255.f;
+            l->textColor[0] = ((c >> 24) & 0xFF) / 255.f;
+            l->textColor[1] = ((c >> 16) & 0xFF) / 255.f;
+            l->textColor[2] = ((c >> 8) & 0xFF) / 255.f;
+            l->textColor[3] = (c & 0xFF) / 255.f;
         }
         if (lua_isnumber(L, 5)) {
             uint32_t e = (uint32_t)lua_tointeger(L, 5);
             l->edgeARGB = e;
-            l->textEdge[0] = ((e >> 16) & 0xFF) / 255.f;
-            l->textEdge[1] = ((e >> 8) & 0xFF) / 255.f;
-            l->textEdge[2] = (e & 0xFF) / 255.f;
-            l->textEdge[3] = ((e >> 24) & 0xFF) / 255.f;
+            l->textEdge[0] = ((e >> 24) & 0xFF) / 255.f;
+            l->textEdge[1] = ((e >> 16) & 0xFF) / 255.f;
+            l->textEdge[2] = ((e >> 8) & 0xFF) / 255.f;
+            l->textEdge[3] = (e & 0xFF) / 255.f;
         }
     }
     auto it = G->fontInfo.find(std::string(setName) + "/" + key);
@@ -4635,7 +4697,7 @@ void LuaUI::setMessageText(const std::string &name, const std::string &body)
         nm->visible = !name.empty();
         nm->text = name;
         nm->fontSize = 38;
-        nm->textARGB = 0xFFFFE4AA;
+        nm->textARGB = 0xFFE4AAFF; // RGBA packing (was 0xFFFFE4AA ARGB)
         nm->textHasColor = true;
         nm->textColor[0] = 1.f; nm->textColor[1] = 228.f / 255.f; nm->textColor[2] = 170.f / 255.f; nm->textColor[3] = 1.f;
         nm->textScale = 1.f;
