@@ -55,6 +55,10 @@ std::string selectSavePath(const std::string &dataDir);
 
 bool readWholeFile(const std::string &path, std::string &out);
 bool writeWholeFile(const std::string &path, const std::string &data);
+// Atomic-ish replace (tmp file + rename).  On Switch the destination is
+// removed first because Horizon's RenameFile refuses to overwrite, with a
+// direct write fallback.
+bool replaceWholeFile(const std::string &path, const std::string &data);
 bool copyFile(const std::string &src, const std::string &dst);
 bool fileExists(const std::string &path);
 long long fileMTime(const std::string &path);

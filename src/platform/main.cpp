@@ -1242,12 +1242,9 @@ void Host::saveReadState()
         out += '\n';
     }
     std::string path = readStatePath();
-    std::string tmp = path + ".tmp";
-    if (writeWholeFile(tmp, out) && rename(tmp.c_str(), path.c_str()) == 0) {
+    if (replaceWholeFile(path, out)) {
         readStateDirty_ = false;
         readStatePending_ = 0;
-    } else {
-        remove(tmp.c_str());
     }
 }
 

@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
 #include <ctime>
 #include <vector>
 
@@ -226,10 +227,8 @@ bool writeSave000Bitmap(const std::string &dataDir, const uint8_t *bitmap)
         memcpy(&out[0], nativesave_tpl::kSave000, kSave000Size);
     memcpy(&out[0], bitmap, kSave000Bitmap);
     if (haveOld && old.size() == out.size() && memcmp(old.data(), out.data(), out.size()) == 0) return true;
-    std::string tmp = p + ".tmp";
-    if (!writeWholeFile(tmp, out)) return false;
-    if (rename(tmp.c_str(), p.c_str()) != 0) {
-        remove(tmp.c_str());
+    if (!replaceWholeFile(p, out)) {
+        logf("save", "failed to replace %s: %s", p.c_str(), strerror(errno));
         return false;
     }
     return true;
@@ -291,20 +290,19 @@ bool writeSave(const std::string &path, const std::string &stateText,
     std::string dir = path.substr(0, path.find_last_of('/'));
     if (!dir.empty()) ensureDir(dir);
     std::string block = buildBlock(stateText, displayText, script, pc, tick);
-    std::string tmp = path + ".tmp";
-    if (!writeWholeFile(tmp, block)) return false;
-    if (rename(tmp.c_str(), path.c_str()) != 0) {
-        remove(tmp.c_str());
+    if (!replaceWholeFile(path, block)) {
+        logf("save", "failed to write %s: %s", path.c_str(), strerror(errno));
         return false;
     }
     // Emulator VM state is stored next to the save (<file>.aemu) instead of
     // inside the native UKMC block.
     std::string sidecar = path + ".aemu";
-    std::string stmp = sidecar + ".tmp";
     if (!stateText.empty() && stateText.compare(0, 15, "ADVHD-EMU-SAVE ") == 0) {
-        if (writeWholeFile(stmp, stateText) && rename(stmp.c_str(), sidecar.c_str()) == 0) return true;
-        remove(stmp.c_str());
-        return false;
+        if (!replaceWholeFile(sidecar, stateText)) {
+            logf("save", "failed to write %s: %s", sidecar.c_str(), strerror(errno));
+            return false;
+        }
+        return true;
     }
     remove(sidecar.c_str());
     return true;

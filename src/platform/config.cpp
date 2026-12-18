@@ -137,8 +137,37 @@ bool writeWholeFile(const std::string &path, const std::string &data)
     FILE *f = fopen(path.c_str(), "wb");
     if (!f) return false;
     size_t wr = data.empty() ? 0 : fwrite(data.data(), 1, data.size(), f);
-    fclose(f);
-    return wr == data.size();
+    bool ok = wr == data.size();
+    if (fflush(f) != 0) ok = false;
+#ifdef __SWITCH__
+    // libnx fclose() flushes its fsdev buffer; fsync() makes sure the SD card
+    // write actually completed before we report success.
+    if (fsync(fileno(f)) != 0) ok = false;
+#endif
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+bool replaceWholeFile(const std::string &path, const std::string &data)
+{
+    std::string tmp = path + ".tmp";
+    if (!writeWholeFile(tmp, data)) {
+        remove(tmp.c_str());
+        return false;
+    }
+#ifdef __SWITCH__
+    // Horizon's fsFsRenameFile fails when the destination exists (so every
+    // overwrite of an existing save failed), hence remove first and fall back
+    // to a direct overwrite if the rename still does not go through.
+    remove(path.c_str());
+    if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    remove(tmp.c_str());
+    return writeWholeFile(path, data);
+#else
+    if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    remove(tmp.c_str());
+    return false;
+#endif
 }
 
 bool copyFile(const std::string &src, const std::string &dst)
