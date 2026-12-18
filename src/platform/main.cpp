@@ -132,6 +132,7 @@ private:
     double luaUiStart_ = 0;
     bool luaInitTried_ = false;
     bool luaMsgOpen_ = false;
+    bool luaButtonsPending_ = false;
     uint64_t luaMsgSerial_ = 0;
     // read-message tracking for the script's skip rules (skip read only /
     // stop skip at unread messages) persisted in <dataDir>/readstate.txt
@@ -3522,22 +3523,37 @@ void Host::updateLuaMessageWindow()
     if (!vis && advancing && luaMsgOpen_ && inGame) vis = true;
     luaUi_.setMessageOpen(vis);
     if (!luaUi_.hasMessageWindow()) return;
+    if (luaButtonsPending_ && luaMsgOpen_ &&
+        !luaUi_.hasActiveEffect("system", "Msg01", "WndDisp") &&
+        !luaUi_.hasActiveEffect("system", "MsgMenu01", "WndDisp")) {
+        luaButtonsPending_ = false;
+        if (luaUi_.hasFunction("openMessageWindowWoEffect")) {
+            bool okW = luaUi_.callVoid("openMessageWindowWoEffect");
+            if (opts_.verbose)
+                logf("lua", "openMessageWindowWoEffect ok=%d err=%s", (int)okW, luaUi_.lastError().c_str());
+            if (luaUi_.hasFunction("refreshCursorPos"))
+                luaUi_.callVoid("refreshCursorPos");
+        }
+    }
     if (vis && !luaMsgOpen_) {
         luaUi_.setMessageHidden(false);
         bool okOpen = luaUi_.callBool("openMessageWindow", true);
         luaMsgOpen_ = true;
         luaMsgSerial_ = (uint64_t)-1;
-        if (opts_.verbose) logf("lua", "openMessageWindow=%d err=%s", (int)okOpen, luaUi_.lastError().c_str());
         // Native engine rebuilds the message-window buttons (MakeWindowBut /
         // SetList / InitButton -> bt_init caches each button rect) through the
         // script's openMessageWindowWoEffect.  openMessageWindow() alone only
         // flips MenuInf.enabled, so without this the toolbar has empty
         // MenuButtonData and no hover/click ever matches (lock/skip/save dead).
-        if (luaUi_.hasFunction("openMessageWindowWoEffect")) {
-            bool okW = luaUi_.callVoid("openMessageWindowWoEffect");
-            if (opts_.verbose)
-                logf("lua", "openMessageWindowWoEffect ok=%d err=%s", (int)okW, luaUi_.lastError().c_str());
-        }
+        // However openMessageWindow slides MsgMenu01 in from MswPos.y+move
+        // (1080) to its resting position (770) with the WndDisp effect, and
+        // bt_init snapshots the layer rect at that instant: calling it right
+        // away caches the off-screen rect and the toolbar buttons can never be
+        // hovered/clicked after the slide.  Defer until WndDisp has finished
+        // (see updateLuaMessageWindow), like the script's own
+        // changeMessageWindow does after the window layout settles.
+        luaButtonsPending_ = true;
+        if (opts_.verbose) logf("lua", "openMessageWindow=%d err=%s", (int)okOpen, luaUi_.lastError().c_str());
     } else if (!vis && luaMsgOpen_) {
         luaUi_.callVoid("closeMessageWindow");
         luaMsgOpen_ = false;

@@ -5117,6 +5117,20 @@ bool LuaUI::hasMessageWindow() const
     return s && (d_->findLayer(s, "Txt01") || d_->findLayer(s, "Msg01"));
 }
 
+bool LuaUI::hasActiveEffect(const char *setName, const char *key, const char *name) const
+{
+    if (!d_) return false;
+    LayerSet *s = d_->getSet(setName);
+    Layer *l = d_->findLayer(s, key);
+    if (!l) return false;
+    for (auto &e : l->effects)
+        if (e.active && (!name || e.name == name)) return true;
+    for (auto &sub : l->subs)
+        for (auto &e : sub.effects)
+            if (e.active && (!name || e.name == name)) return true;
+    return false;
+}
+
 void LuaUI::setMessageText(const std::string &name, const std::string &body)
 {
     if (!d_) return;

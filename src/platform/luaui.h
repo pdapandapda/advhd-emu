@@ -110,6 +110,8 @@ public:
     void setMessageText(const std::string &name, const std::string &body);
     // True if the script created the "system" message window layers.
     bool hasMessageWindow() const;
+    // True while a layer/sub-layer effect with the given name is running.
+    bool hasActiveEffect(const char *setName, const char *key, const char *name) const;
     // Mirror VM message visibility into LUA_STATE_MSGOPEN / MSGHIDE.
     void setMessageOpen(bool open);
     void setMessageHidden(bool hidden);
