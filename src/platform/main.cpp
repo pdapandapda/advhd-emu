@@ -3460,7 +3460,10 @@ void Host::renderScene()
         if (!tx || !tx->t) continue;
         int w = (int)lround(tx->w * L->sx);
         int h = (int)lround(tx->h * L->sy);
-        drawTextureRect(tx->t, (int)lround(L->x), (int)lround(L->y), w, h, 1, L->alpha, L->rot,
+        // Native scene layers place their top-left corner at (x, y) on the
+        // internal canvas (AdvHD2: character sprites with PNA canvases smaller
+        // than the screen and 2x backgrounds rely on this).
+        drawTextureRect(tx->t, (int)lround(L->x), (int)lround(L->y), w, h, 0, L->alpha, L->rot,
                         L->p[0], L->p[1], L->p[2]);
     }
     float oa = game_.overlayAlpha();
