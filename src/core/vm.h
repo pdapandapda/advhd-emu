@@ -100,6 +100,9 @@ public:
     // Lua UI suspension: requested from the onRequest(GAME_PAUSED) callback
     void requestLuaSuspend() { luaSuspend_ = true; }
     void resumeFromLua();
+    // Put the VM back into the modal Lua-UI wait state (used when a gallery
+    // scene replay script ends and the gallery menu takes over again).
+    void enterLuaWait() { state_ = RunState::WaitingLua; luaSuspend_ = false; }
     bool luaSuspend_ = false;
 
     // --- save state --------------------------------------------------------

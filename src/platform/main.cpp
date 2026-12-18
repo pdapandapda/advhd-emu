@@ -1844,6 +1844,9 @@ void Host::handleEvent(const SDL_Event &ev)
         }
         if (luaReady_ && luaUi_.onKey((int)k, true)) return;
         if (k == SDLK_ESCAPE) {
+            // In Lua-UI mode the legacy overlay stack/state is not rendered;
+            // entering Overlay::GameMenu here would freeze the VM invisibly.
+            if (luaReady_) return;
             onEscape();
         } else if (overlay_ != Overlay::None) {
             // overlay keyboard navigation
@@ -4329,6 +4332,24 @@ int Host::run()
             running_ = false;
         }
         if (game_.state() == RunState::Ended) {
+            // Gallery scene replay: the replayed scene script ends with
+            // FileEnd while flag 127 (replay mode) is set.  The native main
+            // loop returns to the gallery menu instead of quitting the game.
+            if (luaReady_ && game_.getFlag(127)) {
+                logf("gallery", "scene replay finished, returning to gallery");
+                game_.setFlag(127, 0);
+                game_.setVar(99, 0);
+                game_.setVar(110, 0);
+                game_.enterLuaWait();
+                bool ok = luaUi_.callVoid("openGallery");
+                if (ok && luaUi_.hasLayers()) {
+                    luaPaused_ = true;
+                    luaModalWait_ = true;
+                    game_.requestLuaSuspend();
+                    continue;
+                }
+                logf("gallery", "openGallery after replay failed: %s", luaUi_.lastError().c_str());
+            }
             logf("host", "script ended, exiting");
             running_ = false;
         }

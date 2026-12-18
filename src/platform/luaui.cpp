@@ -1263,6 +1263,7 @@ static int ll_insertPreviewLayer(lua_State *L)
     l->w = (float)optNum(L, 4, 0);
     l->h = (float)optNum(L, 5, 0);
     l->visible = optBool(L, 6, true);
+    if (G->logOn) G->log("insertPreviewLayer %s/%s %gx%g visible=%d", setName, key, l->w, l->h, (int)l->visible);
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -2400,30 +2401,18 @@ bool LuaUIImpl::capturePreviewSnapshot()
 
 void LuaUIImpl::drawPreview(Layer *l, float ox, float oy, float alpha, float scx, float scy)
 {
+    // The renderLayer RECT viewport (offset + clip) has already been applied:
+    // the snapshot fills the layer box (w,h) scaled by (scx,scy), exactly like
+    // a PNA image layer.  updatePreviewSize() changes PreviewBase SCALE and the
+    // layer RECT to letterbox / stretch / cover / native-pixel the preview.
     if (!previewSnapValid || !previewSnap) return;
-    float bw = l->w > 0.5f ? l->w : (float)previewSnapW; // preview box size
+    float bw = l->w > 0.5f ? l->w : (float)previewSnapW;
     float bh = l->h > 0.5f ? l->h : (float)previewSnapH;
-    // RECT is expressed in preview-box units and selects which part of the
-    // full frame is shown (scripts use it for aspect-fill / zoom modes).
-    float rx = 0, ry = 0, rw = bw, rh = bh;
-    if (l->hasRect && l->rect[2] > 0.5f && l->rect[3] > 0.5f) {
-        rx = l->rect[0]; ry = l->rect[1]; rw = l->rect[2]; rh = l->rect[3];
-    }
-    SDL_Rect src;
-    src.x = (int)std::lround(rx / bw * (float)previewSnapW);
-    src.y = (int)std::lround(ry / bh * (float)previewSnapH);
-    src.w = (int)std::lround(rw / bw * (float)previewSnapW);
-    src.h = (int)std::lround(rh / bh * (float)previewSnapH);
-    if (src.x < 0) src.x = 0;
-    if (src.y < 0) src.y = 0;
-    if (src.x + src.w > previewSnapW) src.w = previewSnapW - src.x;
-    if (src.y + src.h > previewSnapH) src.h = previewSnapH - src.y;
-    if (src.w <= 0 || src.h <= 0) return;
     SDL_Rect dst;
     dst.x = (int)std::lround(ox);
     dst.y = (int)std::lround(oy);
-    dst.w = (int)std::lround(bw * l->sx * scx);
-    dst.h = (int)std::lround(bh * l->sy * scy);
+    dst.w = (int)std::lround(bw * scx);
+    dst.h = (int)std::lround(bh * scy);
     if (dst.w <= 0 || dst.h <= 0) return;
     Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
     SDL_SetTextureAlphaMod(previewSnap, a);
@@ -2431,7 +2420,7 @@ void LuaUIImpl::drawPreview(Layer *l, float ox, float oy, float alpha, float scx
                            (Uint8)std::max(0.f, std::min(255.f, l->color.r * 255.f)),
                            (Uint8)std::max(0.f, std::min(255.f, l->color.g * 255.f)),
                            (Uint8)std::max(0.f, std::min(255.f, l->color.b * 255.f)));
-    SDL_RenderCopy(ren, previewSnap, &src, &dst);
+    SDL_RenderCopy(ren, previewSnap, nullptr, &dst);
 }
 
 void LuaUIImpl::drawLogPreview(Layer *l, float ox, float oy, float alpha, float scx, float scy)
@@ -2483,11 +2472,6 @@ void LuaUIImpl::renderLayer(LayerSet *s, Layer *l)
     bool vis;
     worldOrigin(s, l, ox, oy, vis, alpha, scx, scy);
     if (!vis || alpha <= 0.003f) return;
-    // Preview layers use RECT as a source viewport, not a draw clip.
-    if (l->isPreview && l->previewRequested) {
-        drawPreview(l, ox, oy, alpha, scx, scy);
-        return;
-    }
     if (l->isLogPreview) {
         drawLogPreview(l, ox, oy, alpha, scx, scy);
         return;
@@ -2496,31 +2480,64 @@ void LuaUIImpl::renderLayer(LayerSet *s, Layer *l)
     SDL_Rect oldClip{};
     SDL_RenderGetClipRect(ren, &oldClip);
     bool rectClip = false;
+    bool wantClip = false;
+    SDL_Rect clip{};
     if (l->hasRect && l->rect[2] > 0.5f && l->rect[3] > 0.5f) {
         // RECT is a viewport: the visible window sits at the layer origin and
         // its size is rect.w x rect.h (scaled); the layer content is shifted so
         // that local (rect.x, rect.y) maps to the viewport top-left.
-        SDL_Rect clip;
         clip.x = (int)std::lround(ox);
         clip.y = (int)std::lround(oy);
         clip.w = (int)std::lround(l->rect[2] * scx);
         clip.h = (int)std::lround(l->rect[3] * scy);
         if (clip.w > 0 && clip.h > 0) {
-            if (hadClip) {
-                int x1 = std::max(clip.x, oldClip.x), y1 = std::max(clip.y, oldClip.y);
-                int x2 = std::min(clip.x + clip.w, oldClip.x + oldClip.w);
-                int y2 = std::min(clip.y + clip.h, oldClip.y + oldClip.h);
-                clip = SDL_Rect{x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
+            wantClip = true;
+            rectClip = true;
+        }
+    }
+    // Children of the config preview container (PreviewBase, a sized null
+    // layer) are clipped to the fixed preview panel box: scaling the preview
+    // content (PreviewBase SCALE) must not spill over the panel frame.
+    if (!l->parent.empty()) {
+        Layer *p = findLayer(s, l->parent.c_str());
+        if (p && p != l && p->type == LAYER_NULL && p->w > 0.5f && p->h > 0.5f &&
+            lowerAscii(p->key).find("preview") != std::string::npos) {
+            float px, py, pa, psx, psy;
+            bool pv;
+            worldOrigin(s, p, px, py, pv, pa, psx, psy);
+            SDL_Rect pb{(int)std::lround(px), (int)std::lround(py),
+                        (int)std::lround(p->w), (int)std::lround(p->h)};
+            if (pb.w > 0 && pb.h > 0) {
+                if (!wantClip) { clip = pb; wantClip = true; }
+                else {
+                    int x1 = std::max(clip.x, pb.x), y1 = std::max(clip.y, pb.y);
+                    int x2 = std::min(clip.x + clip.w, pb.x + pb.w);
+                    int y2 = std::min(clip.y + clip.h, pb.y + pb.h);
+                    clip = SDL_Rect{x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
+                }
             }
-            SDL_RenderSetClipRect(ren, &clip);
+        }
+    }
+    if (wantClip) {
+        if (hadClip) {
+            int x1 = std::max(clip.x, oldClip.x), y1 = std::max(clip.y, oldClip.y);
+            int x2 = std::min(clip.x + clip.w, oldClip.x + oldClip.w);
+            int y2 = std::min(clip.y + clip.h, oldClip.y + oldClip.h);
+            clip = SDL_Rect{x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
+        }
+        SDL_RenderSetClipRect(ren, &clip);
+        if (rectClip) {
             // RECT is a viewport onto the scaled layer: its top-left lands on
             // the layer position and the rest of the content shifts out.
             ox -= l->rect[0] * scx;
             oy -= l->rect[1] * scy;
-            rectClip = true;
         }
     }
-    if (l->isText) {
+    if (l->isPreview && l->previewRequested) {
+        // Snapshot content goes through the same RECT viewport semantics as a
+        // PNA image layer (offset by rect.x/y, clipped to rect.w x rect.h).
+        drawPreview(l, ox, oy, alpha, scx, scy);
+    } else if (l->isText) {
         drawText(l, ox, oy, alpha, scx, scy);
     } else {
         // PNA record order is front-to-back: draw from the last record upwards
@@ -3183,6 +3200,7 @@ static int cf_RequestPreview(lua_State *L)
     if (!G || !setName || !key) return 0;
     Layer *l = G->findLayer(setName, key);
     if (l) {
+        if (!l->previewRequested && G->logOn) G->log("RequestPreview %s/%s", setName, key);
         l->previewRequested = true;
         if (l->isPreview) G->previewCapturePending = true;
     }
@@ -3805,8 +3823,6 @@ static const luaL_Reg kLayersMethods[] = {
     {"getScreenAspect", ll_getScreenAspect},
     // no-ops that scripts call for animation / misc features
     {"setCallback", ll_noop},
-    {"setClipLayer", ll_noop},
-    {"setCameraLayer", ll_noop},
     {"setBlurCount", ll_setBlurCount},
     {"l2d_setRandomAnim", ll_noop},
     {"getSubLayerEffect", ll_noop0},
