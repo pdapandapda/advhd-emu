@@ -180,6 +180,10 @@ private:
     // UI/scenes for a different internal size (e.g. 1280x720, exposed through
     // APP_INTERNAL_WIDTH/HEIGHT), which is read from the script suite at init.
     int logicalW_ = 1920, logicalH_ = 1080;
+    // Engine generation reported by the game's own script suite
+    // (legacygame.lua getGameEngineVersion()): 1.x (e.g. 110, 1.998) vs
+    // AdvHD2 2.x (e.g. 210).  Used for version-specific native conventions.
+    double engineVersion_ = 0;
     SDL_Texture *frameTex_ = nullptr;
     bool useFrameTarget_ = false;
     int aspectMode_ = 0; // 0 letterbox, 1 full stretch, 2 side cut (cover), 3 no scaling
@@ -968,6 +972,8 @@ bool Host::init()
             int lw = (int)std::lround(luaUi_.getGlobalNumber("APP_INTERNAL_WIDTH", logicalW_));
             int lh = (int)std::lround(luaUi_.getGlobalNumber("APP_INTERNAL_HEIGHT", logicalH_));
             if (lw >= 320 && lh >= 180 && (lw != logicalW_ || lh != logicalH_)) setLogicalSize(lw, lh);
+            engineVersion_ = luaUi_.callNumber("getGameEngineVersion", 0.0);
+            if (opts_.verbose) logf("lua", "game engine version=%.2f", engineVersion_);
             luaUiStart_ = nowSec();
             // restore persisted script settings (confirm-dialog flags, text/auto
             // speed, boolean toggles written by finalizeLegacyGame)
@@ -3460,10 +3466,14 @@ void Host::renderScene()
         if (!tx || !tx->t) continue;
         int w = (int)lround(tx->w * L->sx);
         int h = (int)lround(tx->h * L->sy);
-        // Native scene layers place their top-left corner at (x, y) on the
-        // internal canvas (AdvHD2: character sprites with PNA canvases smaller
-        // than the screen and 2x backgrounds rely on this).
-        drawTextureRect(tx->t, (int)lround(L->x), (int)lround(L->y), w, h, 0, L->alpha, L->rot,
+        // Scene coordinate convention follows the engine generation declared
+        // by the game's script suite (getGameEngineVersion()):
+        //  - AdvHD 1.x (< 2.0): (x, y) is an offset from the canvas centre
+        //    (scale/zoom around the centre; e.g. Yukan/SLEEPLESS/GD).
+        //  - AdvHD2 (>= 2.0): the layer's top-left corner is placed at (x, y)
+        //    on the internal canvas (e.g. Ryu no Sakura).
+        int pivot = engineVersion_ >= 200.0 ? 0 : 1;
+        drawTextureRect(tx->t, (int)lround(L->x), (int)lround(L->y), w, h, pivot, L->alpha, L->rot,
                         L->p[0], L->p[1], L->p[2]);
     }
     float oa = game_.overlayAlpha();

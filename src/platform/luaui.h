@@ -85,6 +85,9 @@ public:
     bool callBool(const char *name, bool v);
     bool getGlobalBool(const char *name) const;
     double getGlobalNumber(const char *name, double def) const;
+    // Call a script global function with no arguments and return its numeric
+    // result (e.g. getGameEngineVersion()).
+    double callNumber(const char *name, double def) const;
     // Right-button swipe gesture fired: calls the script's onGesture("system", 0, dir, ...)
     // dir: 0=up, 1=right, 2=down, 3=left.
     bool callOnGesture(int dir);

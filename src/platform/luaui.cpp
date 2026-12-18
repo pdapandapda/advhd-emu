@@ -4740,6 +4740,19 @@ double LuaUI::getGlobalNumber(const char *name, double def) const
     return v;
 }
 
+double LuaUI::callNumber(const char *name, double def) const
+{
+    if (!d_ || !d_->L || !name) return def;
+    lua_State *L = d_->L;
+    int top = lua_gettop(L);
+    lua_getglobal(L, name);
+    if (!lua_isfunction(L, -1)) { lua_settop(L, top); return def; }
+    double v = def;
+    if (lua_pcall(L, 0, 1, 0) == LUA_OK && lua_isnumber(L, -1)) v = lua_tonumber(L, -1);
+    lua_settop(L, top);
+    return v;
+}
+
 bool LuaUI::callBool(const char *name, bool v)
 {
     if (!d_ || !d_->L) return false;
