@@ -121,6 +121,7 @@ struct Layer {
     // Internal text colors use the script's RGBA packing (0xRRGGBBAA).
     uint32_t textARGB = 0xFFFFFFFF, edgeARGB = 0x000000FF;
     bool textHasColor = false;
+    int blurCount = 0; // setBlurCount(): radius hint for blurred text drawing
     std::vector<Effect> effects;
     // LAYER PARAM_RECT: visible sub-rect (local coords) used as a viewport
     // (config preview crop / zoom)
@@ -206,6 +207,7 @@ struct LuaUIImpl {
     std::unordered_map<std::string, SDL_Texture *> texCache;
     std::set<std::string> texFailed;
     std::unordered_map<std::string, SDL_Texture *> textTex;
+    std::unordered_map<std::string, SDL_Texture *> blurTexCache; // setBlurCount image layers
     std::unordered_map<int, TTF_Font *> fonts;
     std::unordered_map<std::string, FontInfo> fontInfo;
 
@@ -559,6 +561,7 @@ struct LuaUIImpl {
     TTF_Font *getFont(int px);
     SDL_Texture *renderTextTexture(const std::string &text, int px, uint32_t rgba, int wrapW = 1800);
     SDL_Texture *renderTextTextureOutlined(const std::string &text, int px, uint32_t rgba, int wrapW, int outline);
+    SDL_Texture *renderTextTextureBlurred(const std::string &text, int px, uint32_t rgba, int wrapW, int outline, int blur);
     struct LogRow { int index; float x, y, w, h; };
     int logLineHeight(const std::string &text, int px, int wrapW);
     std::vector<LogRow> logRows(Layer *l);
@@ -1656,6 +1659,16 @@ static int ll_updateTextColor(lua_State *L)
     }
     return 0;
 }
+static int ll_setBlurCount(lua_State *L)
+{
+    // setBlurCount(setName, key, count): blur the layer's text (choice highlight)
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (!l) return 0;
+    int n = optInt(L, 4, 0);
+    l->blurCount = n > 0 ? n : 0;
+    return 0;
+}
 static int ll_noop(lua_State *L)
 {
     if (G && G->logOn) {
@@ -1921,6 +1934,103 @@ SDL_Texture *LuaUIImpl::renderTextTextureOutlined(const std::string &raw, int px
     return t;
 }
 
+// Separable box blur on an RGBA32 surface (premultiplied alpha so glyph
+// edges do not darken).
+static void blurSurfaceRGBA32(SDL_Surface *s, int radius)
+{
+    if (!s || radius <= 0) return;
+    int w = s->w, h = s->h;
+    if (w <= 0 || h <= 0) return;
+    std::vector<float> tmp((size_t)w * h * 4), out((size_t)w * h * 4);
+    const uint8_t *src = (const uint8_t *)s->pixels;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *row = src + (size_t)y * s->pitch;
+        for (int x = 0; x < w; ++x) {
+            const uint8_t *px = row + x * 4;
+            float a = px[3] / 255.f;
+            float *o = &tmp[((size_t)y * w + x) * 4];
+            o[0] = px[0] * a; o[1] = px[1] * a; o[2] = px[2] * a; o[3] = px[3];
+        }
+    }
+    // horizontal
+    for (int y = 0; y < h; ++y) {
+        std::vector<float> pre(4, 0.f);
+        int half = radius;
+        for (int x = -half; x <= half; ++x) {
+            if (x >= 0 && x < w) for (int c = 0; c < 4; ++c) pre[c] += tmp[((size_t)y * w + x) * 4 + c];
+        }
+        for (int x = 0; x < w; ++x) {
+            float *o = &out[((size_t)y * w + x) * 4];
+            float inv = 1.f / (float)(2 * half + 1);
+            for (int c = 0; c < 4; ++c) o[c] = pre[c] * inv;
+            int xo = x - half, xn = x + half + 1;
+            if (xo >= 0) for (int c = 0; c < 4; ++c) pre[c] -= tmp[((size_t)y * w + xo) * 4 + c];
+            if (xn < w) for (int c = 0; c < 4; ++c) pre[c] += tmp[((size_t)y * w + xn) * 4 + c];
+        }
+    }
+    // vertical
+    for (int x = 0; x < w; ++x) {
+        std::vector<float> pre(4, 0.f);
+        int half = radius;
+        for (int y = -half; y <= half; ++y) {
+            if (y >= 0 && y < h) for (int c = 0; c < 4; ++c) pre[c] += out[((size_t)y * w + x) * 4 + c];
+        }
+        for (int y = 0; y < h; ++y) {
+            uint8_t *px = (uint8_t *)s->pixels + (size_t)y * s->pitch + x * 4;
+            float inv = 1.f / (float)(2 * half + 1);
+            float a = pre[3] * inv;
+            if (a <= 0.5f) {
+                px[0] = px[1] = px[2] = px[3] = 0;
+            } else {
+                float af = a / 255.f;
+                for (int c = 0; c < 3; ++c) {
+                    float v = pre[c] * inv / af;
+                    px[c] = (uint8_t)std::max(0.f, std::min(255.f, v + 0.5f));
+                }
+                px[3] = (uint8_t)std::max(0.f, std::min(255.f, a + 0.5f));
+            }
+            int yo = y - half, yn = y + half + 1;
+            if (yo >= 0) for (int c = 0; c < 4; ++c) pre[c] -= out[((size_t)yo * w + x) * 4 + c];
+            if (yn < h) for (int c = 0; c < 4; ++c) pre[c] += out[((size_t)yn * w + x) * 4 + c];
+        }
+    }
+}
+
+SDL_Texture *LuaUIImpl::renderTextTextureBlurred(const std::string &raw, int px, uint32_t rgba, int wrapW, int outline, int blur)
+{
+    std::string clean = cleanTextForRender(raw);
+    if (clean.empty()) return nullptr;
+    TTF_Font *f = getFont(px);
+    if (!f) return nullptr;
+    SDL_Color col;
+    col.r = (rgba >> 24) & 0xFF;
+    col.g = (rgba >> 16) & 0xFF;
+    col.b = (rgba >> 8) & 0xFF;
+    col.a = rgba & 0xFF;
+    if (col.a == 0) col.a = 255;
+    if (wrapW < 32) wrapW = 1800;
+    if (outline > 0) TTF_SetFontOutline(f, outline);
+    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+    if (outline > 0) TTF_SetFontOutline(f, 0);
+    if (!surf) return nullptr;
+    if (blur > 0) {
+        SDL_Surface *conv = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_RGBA32, 0);
+        SDL_FreeSurface(surf);
+        surf = conv;
+        if (surf) blurSurfaceRGBA32(surf, blur);
+    }
+    if (!surf) return nullptr;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
+    SDL_FreeSurface(surf);
+    if (t) {
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+#endif
+    }
+    return t;
+}
+
 int LuaUIImpl::logLineHeight(const std::string &text, int px, int wrapW)
 {
     std::string key = std::to_string(px) + "|" + std::to_string(wrapW) + "|" + text;
@@ -2041,12 +2151,14 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     uint32_t argb = l->textARGB;
     int px = l->fontSize > 0 ? l->fontSize : 32;
     int wrapW = l->w >= 32.f ? (int)l->w : 1800;
-    std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + std::to_string(l->edgeARGB) + "|" + l->fontName + "|" + std::to_string(wrapW);
+    int blur = l->blurCount > 0 ? l->blurCount : 0;
+    std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + std::to_string(l->edgeARGB) + "|" + l->fontName + "|" + std::to_string(wrapW) + "|B" + std::to_string(blur);
     SDL_Texture *t = nullptr;
     auto it = textTex.find(key);
     if (it != textTex.end()) t = it->second;
     if (!t) {
-        t = renderTextTexture(l->text, px, argb, wrapW);
+        t = blur > 0 ? renderTextTextureBlurred(l->text, px, argb, wrapW, 0, blur)
+                     : renderTextTexture(l->text, px, argb, wrapW);
         if (t) textTex[key] = t;
         else return;
     }
@@ -2076,7 +2188,8 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
         auto eit = textTex.find(ekey);
         if (eit != textTex.end()) et = eit->second;
         if (!et) {
-            et = renderTextTextureOutlined(l->text, px, l->edgeARGB, wrapW, out);
+            et = blur > 0 ? renderTextTextureBlurred(l->text, px, l->edgeARGB, wrapW, out, blur)
+                          : renderTextTextureOutlined(l->text, px, l->edgeARGB, wrapW, out);
             if (et) textTex[ekey] = et;
         }
         if (et) {
@@ -2116,6 +2229,33 @@ void LuaUIImpl::drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy
         tex = getStdTexture(sub.pngFile + "#" + std::to_string(sub.id), &sub.pngBytes, sub.pngFile);
     }
     if (!tex) return;
+    // setBlurCount(): blur the layer's image sublayers (e.g. the highlighted
+    // choice bar, SelWndNNN) via a cached blurred copy of the PNA record.
+    if (l->blurCount > 0 && sub.pna && sub.pna->png.size() > 8) {
+        int r = std::max(1, l->blurCount);
+        std::string bk = l->pnaFile + "#" + std::to_string(sub.id) + "@" + std::to_string(r);
+        auto bit = blurTexCache.find(bk);
+        if (bit != blurTexCache.end()) {
+            tex = bit->second;
+        } else {
+            SDL_RWops *rw = SDL_RWFromConstMem(sub.pna->png.data(), (int)sub.pna->png.size());
+            SDL_Surface *surf = rw ? IMG_Load_RW(rw, 1) : nullptr;
+            if (surf) {
+                SDL_Surface *conv = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_RGBA32, 0);
+                SDL_FreeSurface(surf);
+                if (conv) {
+                    blurSurfaceRGBA32(conv, r);
+                    SDL_Texture *bt = SDL_CreateTextureFromSurface(ren, conv);
+                    SDL_FreeSurface(conv);
+                    if (bt) {
+                        SDL_SetTextureBlendMode(bt, SDL_BLENDMODE_BLEND);
+                        blurTexCache[bk] = bt;
+                        tex = bt;
+                    }
+                }
+            }
+        }
+    }
     SDL_QueryTexture(tex, nullptr, nullptr, &tw, &th);
     float baseX = ox + sub.x * scx;
     float baseY = oy + sub.y * scy;
@@ -3464,7 +3604,7 @@ static const luaL_Reg kLayersMethods[] = {
     {"setCallback", ll_noop},
     {"setClipLayer", ll_noop},
     {"setCameraLayer", ll_noop},
-    {"setBlurCount", ll_noop},
+    {"setBlurCount", ll_setBlurCount},
     {"l2d_setRandomAnim", ll_noop},
     {"getSubLayerEffect", ll_noop0},
     {nullptr, nullptr}};
