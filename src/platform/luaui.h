@@ -118,6 +118,9 @@ public:
     void appendLog(const std::string &name, const std::string &text, const std::string &voice = std::string());
     // Attach a voice file to the most recently appended backlog line.
     void setLastLogVoice(const std::string &voice);
+    // Attach a scene thumbnail (ABGR8888 pixels, w x h) to backlog line idx;
+    // shown by insertLogPreviewLayer layers while hovering the backlog.
+    void setLogThumbnail(int idx, int w, int h, const void *pixels);
     // Voice file recorded for backlog line idx ("" when the line has no voice).
     std::string logVoiceAt(int idx) const;
     int logCount() const;

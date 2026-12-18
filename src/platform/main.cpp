@@ -141,6 +141,11 @@ private:
     std::string curMsgKey_;
     bool curMsgWasRead_ = true;
     bool pendingLogVoice_ = false;
+    // Backlog scene thumbnail pending capture (insertLogPreviewLayer): the
+    // scene snapshot for the log line appended on the last update is grabbed
+    // on the next render pass (before the Lua UI is drawn).
+    bool pendingLogThumb_ = false;
+    int pendingLogThumbIndex_ = -1;
     std::string lastVoiceFile_;
     void loadReadState();
     void saveReadState();
@@ -156,6 +161,7 @@ private:
     int selectRefreshFrames_ = 0;
     std::string luaMsgName_, luaMsgBody_;
     void updateLuaMessageWindow();
+    void captureLogThumbnail();
     double titleEnter_ = 0;
     int titleSub_ = 0;          // 0 = main title, 1 = gallery sub-menu
     double mouseDownTime_ = 0;
@@ -3530,6 +3536,8 @@ void Host::updateLuaMessageWindow()
         if (luaUi_.hasFunction("nameWindowVisible"))
             luaUi_.callInt("nameWindowVisible", luaMsgName_.empty() ? 0 : 1);
         luaUi_.appendLog(game_.msgName(), game_.msgText());
+        pendingLogThumb_ = true;
+        pendingLogThumbIndex_ = luaUi_.logCount() - 1;
         pendingLogVoice_ = true; // bind the VM's PlayVoice event (same frame) to this line
         luaUi_.setMessageText(luaMsgName_, std::string());
         {
@@ -3560,6 +3568,44 @@ void Host::updateLuaMessageWindow()
             luaUi_.setMessageText(luaMsgName_, luaMsgBody_);
         }
     }
+}
+
+// Grab a 16:9 scene thumbnail for the backlog line appended on the last
+// update (insertLogPreviewLayer / LogPreview hover preview).  Called right
+// after renderScene() drew the scene, before the Lua message UI is drawn.
+void Host::captureLogThumbnail()
+{
+    pendingLogThumb_ = false;
+    if (!luaReady_ || !ren_ || pendingLogThumbIndex_ < 0) return;
+    int sw = 0, sh = 0;
+    SDL_GetRendererOutputSize(ren_, &sw, &sh); // active target size when a target is set
+    if (sw <= 0 || sh <= 0) return;
+    std::vector<uint8_t> px((size_t)sw * (size_t)sh * 4);
+    if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) return;
+    const int tw = 192, th = 108;
+    SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(px.data(), sw, sh, 32, sw * 4, SDL_PIXELFORMAT_ABGR8888);
+    if (!full) return;
+    SDL_Surface *small = SDL_CreateRGBSurfaceWithFormat(0, tw, th, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!small) { SDL_FreeSurface(full); return; }
+    SDL_Rect src;
+    const double targetAspect = 16.0 / 9.0;
+    const double aspect = (double)sw / (double)sh;
+    if (aspect > targetAspect) {
+        src.h = sh;
+        src.w = (int)std::lround((double)sh * targetAspect);
+    } else {
+        src.w = sw;
+        src.h = (int)std::lround((double)sw / targetAspect);
+    }
+    if (src.w > sw) src.w = sw;
+    if (src.h > sh) src.h = sh;
+    src.x = (sw - src.w) / 2;
+    src.y = (sh - src.h) / 2;
+    SDL_Rect dst{0, 0, tw, th};
+    SDL_BlitScaled(full, &src, small, &dst);
+    luaUi_.setLogThumbnail(pendingLogThumbIndex_, tw, th, small->pixels);
+    SDL_FreeSurface(small);
+    SDL_FreeSurface(full);
 }
 
 void Host::renderMessage()
@@ -3768,6 +3814,7 @@ void Host::render()
         else renderTitle();
     } else {
         renderScene();
+        if (pendingLogThumb_) captureLogThumbnail();
         bool luaMsgDraw = luaReady_ && luaMsgOpen_ && luaUi_.hasMessageWindow();
         if (game_.textVisible() && !luaMsgDraw) renderMessage();
         if (game_.state() == RunState::WaitingChoice && !luaSelectHandled_) renderChoices();

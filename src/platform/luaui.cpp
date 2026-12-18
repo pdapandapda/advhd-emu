@@ -132,6 +132,16 @@ struct Layer {
     bool logInited = false;
     bool isLog = false;
     bool isThumbnail = false;
+    // insertPreviewLayer / RequestPreview: layer shows a snapshot of the live
+    // screen (config preview panel); RECT (if set) selects a sub-view.
+    bool isPreview = false;
+    bool previewRequested = false;
+    // insertLogPreviewLayer: backlog hover scene thumbnail bound to a log line.
+    bool isLogPreview = false;
+    int logPreviewLine = -1;
+    // setCameraLayer / setClipLayer flags (backlog scrolling view/clip)
+    bool cameraLayer = false;
+    bool clipLayer = false;
     // movie placeholder
     std::string movieFile;
     // lightweight animation registration (setAnimation / startAnimation / stopAnimation)
@@ -224,6 +234,18 @@ struct LuaUIImpl {
     std::vector<std::string> selectTexts; // current choice labels (select window)
     std::vector<std::string> logLines;
     std::vector<std::string> logVoices; // parallel to logLines: voice file for backlog replay
+    // Backlog scene thumbnails (insertLogPreviewLayer): raw ABGR8888 pixels
+    // parallel to logLines, plus a per-entry serial used as texture cache key.
+    std::vector<std::vector<uint8_t>> logThumbs;
+    std::vector<uint32_t> logThumbSerials;
+    uint32_t logThumbSerialCounter = 0;
+    int logThumbW = 0, logThumbH = 0;
+    std::unordered_map<uint32_t, SDL_Texture *> logThumbTex;
+    // RequestPreview snapshot of the base screen (title/scene before config UI)
+    SDL_Texture *previewSnap = nullptr;
+    int previewSnapW = 0, previewSnapH = 0;
+    bool previewSnapValid = false;
+    bool previewCapturePending = false;
     std::unordered_map<std::string, int> logHeightCache;
     int logPageLines = 4;
     int logHitLine = -1;
@@ -567,6 +589,10 @@ struct LuaUIImpl {
     std::vector<LogRow> logRows(Layer *l);
     int logContentHeight(Layer *l);
     void drawLog(Layer *l, float ox, float oy, float alpha, float scx, float scy);
+    void drawPreview(Layer *l, float ox, float oy, float alpha, float scx, float scy);
+    void drawLogPreview(Layer *l, float ox, float oy, float alpha, float scx, float scy);
+    bool setHasActivePreview(const LayerSet *s) const;
+    bool capturePreviewSnapshot();
     void parseFontSetText(const std::vector<std::string> &args);
     void tickEffects(double dt);
     void tickAnimations();
@@ -1224,6 +1250,57 @@ static int ll_deleteThumbnail(lua_State *L)
     if (s) G->removeLayer(s, optStr(L, 3));
     return 0;
 }
+static int ll_insertPreviewLayer(lua_State *L)
+{
+    // insertPreviewLayer(setName, key, w, h, visible): a layer showing a
+    // snapshot of the live screen, filled by RequestPreview(setName, key).
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_STD;
+    l->isPreview = true;
+    l->w = (float)optNum(L, 4, 0);
+    l->h = (float)optNum(L, 5, 0);
+    l->visible = optBool(L, 6, true);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_insertLogPreviewLayer(lua_State *L)
+{
+    // insertLogPreviewLayer(setName, key, lineIndex, w, h, visible): backlog
+    // hover scene thumbnail displaying the scene captured for log line index.
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    int line = optInt(L, 4, -1);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_STD;
+    l->isLogPreview = true;
+    l->logPreviewLine = line;
+    l->w = (float)optNum(L, 5, 0);
+    l->h = (float)optNum(L, 6, 0);
+    l->visible = optBool(L, 7, true);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int ll_setCameraLayer(lua_State *L)
+{
+    // setCameraLayer(setName, key, flag): backlog text layer scrolls as a
+    // camera-panned surface (our drawLog already offsets rows by logStart).
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l) l->cameraLayer = optBool(L, 4, true);
+    return 0;
+}
+static int ll_setClipLayer(lua_State *L)
+{
+    // setClipLayer(setName, key, flag): clip the layer to its rect.
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l) l->clipLayer = optBool(L, 4, true);
+    return 0;
+}
 static int ll_insertNullGeneric(lua_State *L)
 {
     const char *setName = optStr(L, 2);
@@ -1814,16 +1891,6 @@ static int ll_noopTrue(lua_State *L)
     lua_pushboolean(L, 1);
     return 1;
 }
-static int ll_noopBool(lua_State *L)
-{
-    if (G && G->logOn) {
-        lua_Debug ar;
-        const char *nm = "?";
-        if (lua_getstack(L, 0, &ar) && lua_getinfo(L, "n", &ar) && ar.name) nm = ar.name;
-        G->log("NOOP %s", nm);
-    }
-    return 0;
-}
 static int ll_noop0(lua_State *L)
 {
     if (G && G->logOn) {
@@ -2295,6 +2362,120 @@ void LuaUIImpl::drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy
     SDL_RenderCopy(ren, tex, (sub.hasRect && sub.rect[2] > 0.5f) ? &src : nullptr, &dst);
 }
 
+bool LuaUIImpl::setHasActivePreview(const LayerSet *s) const
+{
+    if (!s) return false;
+    for (auto &lp : s->layers) {
+        Layer *l = lp.get();
+        if (l->visible && l->isPreview && l->previewRequested) return true;
+    }
+    return false;
+}
+
+bool LuaUIImpl::capturePreviewSnapshot()
+{
+    // Read the frame rendered so far (title screen or game scene, before the
+    // config UI set is drawn) from the active render target into a texture.
+    if (!ren) return false;
+    int sw = 0, sh = 0;
+    SDL_GetRendererOutputSize(ren, &sw, &sh); // active target size when a target is set
+    if (sw <= 0 || sh <= 0) return false;
+    std::vector<uint8_t> px((size_t)sw * (size_t)sh * 4);
+    if (SDL_RenderReadPixels(ren, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) {
+        log("preview snapshot read failed: %s", SDL_GetError());
+        return false;
+    }
+    if (!previewSnap || previewSnapW != sw || previewSnapH != sh) {
+        if (previewSnap) SDL_DestroyTexture(previewSnap);
+        previewSnap = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, sw, sh);
+        previewSnapW = sw;
+        previewSnapH = sh;
+        if (!previewSnap) { previewSnapW = previewSnapH = 0; return false; }
+        SDL_SetTextureBlendMode(previewSnap, SDL_BLENDMODE_BLEND);
+    }
+    SDL_UpdateTexture(previewSnap, nullptr, px.data(), sw * 4);
+    previewSnapValid = true;
+    return true;
+}
+
+void LuaUIImpl::drawPreview(Layer *l, float ox, float oy, float alpha, float scx, float scy)
+{
+    if (!previewSnapValid || !previewSnap) return;
+    float bw = l->w > 0.5f ? l->w : (float)previewSnapW; // preview box size
+    float bh = l->h > 0.5f ? l->h : (float)previewSnapH;
+    // RECT is expressed in preview-box units and selects which part of the
+    // full frame is shown (scripts use it for aspect-fill / zoom modes).
+    float rx = 0, ry = 0, rw = bw, rh = bh;
+    if (l->hasRect && l->rect[2] > 0.5f && l->rect[3] > 0.5f) {
+        rx = l->rect[0]; ry = l->rect[1]; rw = l->rect[2]; rh = l->rect[3];
+    }
+    SDL_Rect src;
+    src.x = (int)std::lround(rx / bw * (float)previewSnapW);
+    src.y = (int)std::lround(ry / bh * (float)previewSnapH);
+    src.w = (int)std::lround(rw / bw * (float)previewSnapW);
+    src.h = (int)std::lround(rh / bh * (float)previewSnapH);
+    if (src.x < 0) src.x = 0;
+    if (src.y < 0) src.y = 0;
+    if (src.x + src.w > previewSnapW) src.w = previewSnapW - src.x;
+    if (src.y + src.h > previewSnapH) src.h = previewSnapH - src.y;
+    if (src.w <= 0 || src.h <= 0) return;
+    SDL_Rect dst;
+    dst.x = (int)std::lround(ox);
+    dst.y = (int)std::lround(oy);
+    dst.w = (int)std::lround(bw * l->sx * scx);
+    dst.h = (int)std::lround(bh * l->sy * scy);
+    if (dst.w <= 0 || dst.h <= 0) return;
+    Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
+    SDL_SetTextureAlphaMod(previewSnap, a);
+    SDL_SetTextureColorMod(previewSnap,
+                           (Uint8)std::max(0.f, std::min(255.f, l->color.r * 255.f)),
+                           (Uint8)std::max(0.f, std::min(255.f, l->color.g * 255.f)),
+                           (Uint8)std::max(0.f, std::min(255.f, l->color.b * 255.f)));
+    SDL_RenderCopy(ren, previewSnap, &src, &dst);
+}
+
+void LuaUIImpl::drawLogPreview(Layer *l, float ox, float oy, float alpha, float scx, float scy)
+{
+    int idx = l->logPreviewLine;
+    if (idx < 0 || idx >= (int)logThumbSerials.size()) return;
+    uint32_t serial = logThumbSerials[idx];
+    if (!serial) return;
+    SDL_Texture *t = nullptr;
+    auto it = logThumbTex.find(serial);
+    if (it != logThumbTex.end()) t = it->second;
+    if (!t) {
+        if (idx >= (int)logThumbs.size() || logThumbs[idx].empty() || logThumbW <= 0 || logThumbH <= 0) return;
+        const std::vector<uint8_t> &px = logThumbs[idx];
+        t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, logThumbW, logThumbH);
+        if (!t) return;
+        SDL_UpdateTexture(t, nullptr, px.data(), logThumbW * 4);
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+        logThumbTex[serial] = t;
+        if (logThumbTex.size() > 64) {
+            for (auto tit = logThumbTex.begin(); tit != logThumbTex.end();) {
+                if (tit->first == serial) { ++tit; continue; }
+                bool used = false;
+                for (uint32_t s2 : logThumbSerials) if (s2 == tit->first) { used = true; break; }
+                if (!used) {
+                    if (tit->second) SDL_DestroyTexture(tit->second);
+                    tit = logThumbTex.erase(tit);
+                } else ++tit;
+            }
+        }
+    }
+    float w = l->w > 0.5f ? l->w : (float)logThumbW;
+    float h = l->h > 0.5f ? l->h : (float)logThumbH;
+    SDL_Rect dst;
+    dst.x = (int)std::lround(ox);
+    dst.y = (int)std::lround(oy);
+    dst.w = (int)std::lround(w * l->sx * scx);
+    dst.h = (int)std::lround(h * l->sy * scy);
+    if (dst.w <= 0 || dst.h <= 0) return;
+    Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
+    SDL_SetTextureAlphaMod(t, a);
+    SDL_RenderCopy(ren, t, nullptr, &dst);
+}
+
 void LuaUIImpl::renderLayer(LayerSet *s, Layer *l)
 {
     if (!l->visible) return;
@@ -2302,6 +2483,15 @@ void LuaUIImpl::renderLayer(LayerSet *s, Layer *l)
     bool vis;
     worldOrigin(s, l, ox, oy, vis, alpha, scx, scy);
     if (!vis || alpha <= 0.003f) return;
+    // Preview layers use RECT as a source viewport, not a draw clip.
+    if (l->isPreview && l->previewRequested) {
+        drawPreview(l, ox, oy, alpha, scx, scy);
+        return;
+    }
+    if (l->isLogPreview) {
+        drawLogPreview(l, ox, oy, alpha, scx, scy);
+        return;
+    }
     SDL_bool hadClip = SDL_RenderIsClipEnabled(ren);
     SDL_Rect oldClip{};
     SDL_RenderGetClipRect(ren, &oldClip);
@@ -2984,7 +3174,20 @@ static int cf_Request(lua_State *L)
     return 0;
 }
 static int cf_RequestInterrupt(lua_State *L) { return 0; }
-static int cf_RequestPreview(lua_State *L) { return 0; }
+static int cf_RequestPreview(lua_State *L)
+{
+    // RequestPreview(setName, key): ask the engine to refresh the preview
+    // layer with the current base screen (captured on the next render pass).
+    const char *setName = optStr(L, 1);
+    const char *key = optStr(L, 2);
+    if (!G || !setName || !key) return 0;
+    Layer *l = G->findLayer(setName, key);
+    if (l) {
+        l->previewRequested = true;
+        if (l->isPreview) G->previewCapturePending = true;
+    }
+    return 0;
+}
 static int cf_RequestShell(lua_State *L)
 {
     const char *url = optStr(L, 1);
@@ -3535,12 +3738,12 @@ static const luaL_Reg kLayersMethods[] = {
     {"insertMovieLayer", ll_insertMovieLayer},
     {"insertThumbnailLayer", ll_insertThumbnailLayer},
     {"deleteThumbnail", ll_deleteThumbnail},
-    {"insertPreviewLayer", ll_insertNullGeneric},
-    {"insertLogPreviewLayer", ll_insertNullGeneric},
+    {"insertPreviewLayer", ll_insertPreviewLayer},
+    {"insertLogPreviewLayer", ll_insertLogPreviewLayer},
     {"insertLogLayer", ll_insertLogLayer},
     {"insertCommandLineLayer", ll_insertNullGeneric},
-    {"setCameraLayer", ll_noopBool},
-    {"setClipLayer", ll_noopBool},
+    {"setCameraLayer", ll_setCameraLayer},
+    {"setClipLayer", ll_setClipLayer},
     {"getLogTextInfo", ll_getLogTextInfo},
     {"getLogTextDrawCount", ll_getLogTextDrawCount},
     {"getLogTextLine", ll_getLogTextLine},
@@ -4240,6 +4443,9 @@ void LuaUI::shutdown()
     if (d_->ren) {
         for (auto &kv : d_->texCache) if (kv.second) SDL_DestroyTexture(kv.second);
         for (auto &kv : d_->textTex) if (kv.second) SDL_DestroyTexture(kv.second);
+        for (auto &kv : d_->blurTexCache) if (kv.second) SDL_DestroyTexture(kv.second);
+        for (auto &kv : d_->logThumbTex) if (kv.second) SDL_DestroyTexture(kv.second);
+        if (d_->previewSnap) SDL_DestroyTexture(d_->previewSnap);
     }
     for (auto &kv : d_->fonts) if (kv.second) TTF_CloseFont(kv.second);
     d_->fonts.clear();
@@ -4359,7 +4565,17 @@ void LuaUI::update(double dt)
 void LuaUI::render()
 {
     if (!d_ || !d_->ren) return;
-    for (auto &sp : d_->sets) d_->renderLayerSet(sp.get());
+    bool capturedThisFrame = false;
+    for (auto &sp : d_->sets) {
+        // A pending RequestPreview captures the frame rendered so far (title /
+        // scene, before the config set itself) on first encountering a preview
+        // layer, then keeps serving that snapshot to every preview layer.
+        if (!capturedThisFrame && d_->previewCapturePending && d_->setHasActivePreview(sp.get())) {
+            capturedThisFrame = true;
+            if (d_->capturePreviewSnapshot()) d_->previewCapturePending = false;
+        }
+        d_->renderLayerSet(sp.get());
+    }
 }
 
 bool LuaUI::onMouseMove(int x, int y)
@@ -4790,10 +5006,27 @@ void LuaUI::appendLog(const std::string &name, const std::string &text, const st
     if (d_->logVoices.size() < d_->logLines.size()) d_->logVoices.resize(d_->logLines.size());
     d_->logLines.push_back(line);
     d_->logVoices.push_back(voice);
+    if (d_->logThumbs.size() < d_->logLines.size()) d_->logThumbs.emplace_back();
+    if (d_->logThumbSerials.size() < d_->logLines.size()) d_->logThumbSerials.push_back(0);
     if (d_->logLines.size() > 200) {
         d_->logLines.erase(d_->logLines.begin());
         d_->logVoices.erase(d_->logVoices.begin());
+        if (!d_->logThumbs.empty()) d_->logThumbs.erase(d_->logThumbs.begin());
+        if (!d_->logThumbSerials.empty()) d_->logThumbSerials.erase(d_->logThumbSerials.begin());
     }
+}
+
+void LuaUI::setLogThumbnail(int idx, int w, int h, const void *pixels)
+{
+    if (!d_ || idx < 0 || !pixels || w <= 0 || h <= 0) return;
+    if (idx >= (int)d_->logThumbs.size()) d_->logThumbs.resize(idx + 1);
+    if ((int)d_->logThumbSerials.size() < (int)d_->logThumbs.size()) d_->logThumbSerials.resize(d_->logThumbs.size(), 0);
+    const uint8_t *p = (const uint8_t *)pixels;
+    d_->logThumbs[idx].assign(p, p + (size_t)w * (size_t)h * 4);
+    d_->logThumbW = w;
+    d_->logThumbH = h;
+    d_->logThumbSerials[idx] = ++d_->logThumbSerialCounter;
+    if (d_->logOn) d_->log("log thumbnail #%d (%dx%d)", idx, w, h);
 }
 
 void LuaUI::setLastLogVoice(const std::string &voice)
