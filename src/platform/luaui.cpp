@@ -4312,6 +4312,27 @@ void LuaUI::update(double dt)
             "if g_MenuMsgWin and g_MenuMsgWin.MenuEffect then g_MenuMsgWin:MenuEffect() end";
         if (luaL_dostring(d_->L, kMsgUpdate) != LUA_OK) d_->setErr("msgUpdate");
     }
+    // Native per-frame select-window poll: the native engine calls the script's
+    // global isSelectEffect(), which runs g_MenuMsgWin:SelectEffect().  That
+    // detects when the SelDisp effect finished, runs SelectEffectEndJob
+    // (removes the select layers) and clears MenuInf.select_effect.  Without
+    // this poll select_effect stays true after closeSelect and
+    // GetMenuMouseEnable() keeps rejecting message-window toolbar clicks.
+    if (d_->initialized && hasFunction("isSelectEffect")) {
+        if (lua_getglobal(d_->L, "isSelectEffect") == LUA_TFUNCTION) {
+            if (lua_pcall(d_->L, 0, 0, 0) != LUA_OK) {
+                const char *m = lua_tostring(d_->L, -1);
+                std::string em = std::string("isSelectEffect: ") + (m ? m : "?");
+                if (em != d_->lastError) {
+                    d_->lastError = em;
+                    d_->log("ERROR %s", d_->lastError.c_str());
+                }
+                lua_pop(d_->L, 1);
+            }
+        } else {
+            lua_pop(d_->L, 1);
+        }
+    }
     // Per-frame overlay/gesture-hint update (called by the native engine every frame).
     // updateOverlay(gestureIndex, mouseActive, elapsedMs): with mouseActive=false and
     // elapsedMs below the 300ms long-press threshold the script hides the hint layers.
