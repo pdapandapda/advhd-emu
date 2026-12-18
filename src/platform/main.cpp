@@ -3528,6 +3528,16 @@ void Host::updateLuaMessageWindow()
         luaMsgOpen_ = true;
         luaMsgSerial_ = (uint64_t)-1;
         if (opts_.verbose) logf("lua", "openMessageWindow=%d err=%s", (int)okOpen, luaUi_.lastError().c_str());
+        // Native engine rebuilds the message-window buttons (MakeWindowBut /
+        // SetList / InitButton -> bt_init caches each button rect) through the
+        // script's openMessageWindowWoEffect.  openMessageWindow() alone only
+        // flips MenuInf.enabled, so without this the toolbar has empty
+        // MenuButtonData and no hover/click ever matches (lock/skip/save dead).
+        if (luaUi_.hasFunction("openMessageWindowWoEffect")) {
+            bool okW = luaUi_.callVoid("openMessageWindowWoEffect");
+            if (opts_.verbose)
+                logf("lua", "openMessageWindowWoEffect ok=%d err=%s", (int)okW, luaUi_.lastError().c_str());
+        }
     } else if (!vis && luaMsgOpen_) {
         luaUi_.callVoid("closeMessageWindow");
         luaMsgOpen_ = false;
