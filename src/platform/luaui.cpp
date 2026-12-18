@@ -204,6 +204,7 @@ struct LuaUIImpl {
     // persistency / engine state
     std::unordered_map<std::string, int> registry;
     bool registryDirty = false;
+    int lastSavedSlot = -1; // most recent in-process save (NEW badge tie-break)
     std::vector<std::string> logLines;
     std::vector<std::string> logVoices; // parallel to logLines: voice file for backlog replay
     std::unordered_map<std::string, int> logHeightCache;
@@ -1159,18 +1160,27 @@ static int ll_insertThumbnailLayer(lua_State *L)
         lua_pushboolean(L, 0);
         return 1;
     }
-    // The native engine displays save thumbnails at 1/8 of the internal canvas
-    // (1920x1080 -> 240x135; 1280x720 -> 160x90); the script places the date
-    // text right beneath that box and only sets the layer position.
-    float thumbW = 240.f, thumbH = 135.f;
-    {
-        lua_getglobal(L, "APP_INTERNAL_WIDTH");
-        if (lua_isnumber(L, -1)) {
-            float lw = (float)lua_tonumber(L, -1);
-            if (lw >= 320.f) { thumbW = lw / 8.f; thumbH = thumbW * 9.f / 16.f; }
-        }
-        lua_pop(L, 1);
+    // The native engine sizes save thumbnails according to the script suite's
+    // slot layout (the placeholder PNA card art defines the frame; the script
+    // only sets the layer position):
+    //  - newer two-row toolbar suite (g_MenuMsgUseMenu2, e.g. Yukan / newer
+    //    AdvHD2 titles): thumbnail fills the slot frame at 15% of the canvas
+    //    (1920x1080 -> 288x162; 1280x720 -> 192x108).
+    //  - older single-row suite (SLEEPLESS / Great Deceiver): 1/8 of the
+    //    canvas (1920x1080 -> 240x135), with the date text right below it.
+    float lw = 1920.f;
+    lua_getglobal(L, "APP_INTERNAL_WIDTH");
+    if (lua_isnumber(L, -1)) {
+        float v = (float)lua_tonumber(L, -1);
+        if (v >= 320.f) lw = v;
     }
+    lua_pop(L, 1);
+    float scale = 1.f / 8.f;
+    lua_getglobal(L, "g_useNISFilter"); // present only in the newer suite
+    bool twoMenu = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    if (twoMenu) scale = 0.15f;
+    float thumbW = lw * scale, thumbH = thumbW * 9.f / 16.f;
     l->w = thumbW;
     l->h = thumbH;
     l->isThumbnail = true;
@@ -2645,7 +2655,9 @@ static int cf_FindNewData(lua_State *L)
                 int slot = saveModeToSlot(modes[m], i);
                 if (slot < 0 || !saveSlotExists(slot)) continue;
                 SaveSlotMeta meta = readSlotMeta(G->dataDir, slot);
-                if (meta.mtime >= bestMtime) {
+                bool newer = meta.mtime > bestMtime ||
+                             (meta.mtime == bestMtime && slot == G->lastSavedSlot);
+                if (newer || (bestType < 0)) {
                     bestMtime = meta.mtime;
                     bestType = types[m];
                     bestIdx = i;
@@ -2656,18 +2668,31 @@ static int cf_FindNewData(lua_State *L)
         lua_pushinteger(L, bestIdx);
         return 2;
     }
-    int limit = mode == 4 ? kNormalSlotCount : (mode == 2 ? kAutoSlotCount : kQuickSlotCount);
-    int start = (prevMode == mode && prevIdx > 0 && prevIdx <= limit) ? prevIdx - 1 : limit;
-    // newest = highest existing index not after the previous cursor
-    for (int i = start; i >= 1; --i) {
+    (void)prevMode; (void)prevIdx;
+    int limit = mode == 4 ? kNormalSlotCount : (mode == 2 ? kAutoSlotCount : (mode == 1 ? kQuickSlotCount : 0));
+    // "Newest" is the most recently written save (mtime), not the highest
+    // slot number: the NEW badge must follow the slot that was just saved /
+    // overwritten, even if it is an earlier slot.  In-process saves win ties
+    // (filesystems with coarse timestamps).
+    int bestIdx = 0;
+    long long bestMtime = -1;
+    for (int i = 1; i <= limit; ++i) {
         int slot = saveModeToSlot(mode, i);
-        if (slot >= 0 && saveSlotExists(slot)) {
-            // Return value convention expected by the script:
-            //   0 = normal data, 1 = quick data, 2 = auto data
-            lua_pushinteger(L, mode == 4 ? 0 : mode);
-            lua_pushinteger(L, i);
-            return 2;
+        if (slot < 0 || !saveSlotExists(slot)) continue;
+        SaveSlotMeta meta = readSlotMeta(G->dataDir, slot);
+        bool newer = meta.mtime > bestMtime ||
+                     (meta.mtime == bestMtime && slot == G->lastSavedSlot);
+        if (newer || bestIdx == 0) {
+            bestMtime = meta.mtime;
+            bestIdx = i;
         }
+    }
+    if (bestIdx > 0) {
+        // Return value convention expected by the script:
+        //   0 = normal data, 1 = quick data, 2 = auto data
+        lua_pushinteger(L, mode == 4 ? 0 : mode);
+        lua_pushinteger(L, bestIdx);
+        return 2;
     }
     // No data: return an invalid type (-1) so newer scripts that draw a NEW
     // badge when type >= 0 don't mark slot 1 on an empty save page.  Page
@@ -3954,6 +3979,20 @@ bool LuaUI::onKey(int keycode, bool down)
         lua_pop(d_->L, 1);
     }
     return d_->paused;
+}
+
+bool LuaUI::hasGlobal(const char *name) const
+{
+    if (!d_ || !d_->L || !name) return false;
+    lua_getglobal(d_->L, name);
+    bool e = !lua_isnil(d_->L, -1);
+    lua_pop(d_->L, 1);
+    return e;
+}
+
+void LuaUI::setLastSavedSlot(int slot)
+{
+    if (d_) d_->lastSavedSlot = slot;
 }
 
 bool LuaUI::hasFunction(const char *name) const

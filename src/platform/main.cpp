@@ -971,25 +971,29 @@ bool Host::init()
             // overwrite/load/quit confirmation prompts.  Reset them once so the
             // overwrite confirmation works again; afterwards the dialog's
             // checkbox can set individual flags and they persist normally.
-            if (luaUi_.getRegistryDword("InfoDisableFlagReset", 0) < 1) {
+            if (luaUi_.getRegistryDword("InfoDisableFlagReset", 0) < 2) {
                 for (int i = 1; i <= 9; ++i)
                     luaUi_.setRegistryDword(("InfoDisableFlag" + std::to_string(i)).c_str(), 0);
-                luaUi_.setRegistryDword("InfoDisableFlagReset", 1);
+                luaUi_.setRegistryDword("InfoDisableFlagReset", 2);
             }
             // script convention: screenMode 0 = fullscreen, 1 = windowed
             // (newer scripts read "screenMode", older AdvHD reads "ScreenMode")
             luaUi_.setRegistryDword("screenMode", cfg_.fullscreen ? 0 : 1);
             luaUi_.setRegistryDword("ScreenMode", cfg_.fullscreen ? 0 : 1);
-            // Script default (fresh registry: key absent -> g_MswMenuHopup =
-            // false): the message-window toolbar is pinned at the bottom and
-            // the close button stays fixed with the window.  Earlier builds
-            // forced the hop-up (auto-hide) mode as default, which made the
-            // whole MsgMenu01 layer (toolbar + close button) slide together
-            // and tucked the toolbar off-screen.
-            luaUi_.setRegistryDefault("MswMenuHopup", 0);
-            if (luaUi_.getRegistryDword("MswMenuHopupDefault", 0) < 3) {
-                luaUi_.setRegistryDword("MswMenuHopup", 0);
-                luaUi_.setRegistryDword("MswMenuHopupDefault", 3);
+            // Toolbar hop-up default follows the loaded script suite's design:
+            //  - newer two-row toolbar suite (defines g_MenuMsgUseMenu2, e.g.
+            //    Yukan / newer AdvHD2): responsive toolbar (slides in/out with
+            //    the cursor) is the native default -> MswMenuHopup = 1.
+            //  - older single-row suite (SLEEPLESS / Great Deceiver): pinned
+            //    toolbar with fixed close button is the native default -> 0.
+            // The in-game lock button toggles it afterwards and the user's
+            // choice persists; the marker only migrates registries written by
+            // older builds that hardcoded the other suite's default.
+            int hopupDefault = luaUi_.hasGlobal("g_useNISFilter") ? 1 : 0;
+            luaUi_.setRegistryDefault("MswMenuHopup", hopupDefault);
+            if (luaUi_.getRegistryDword("MswMenuHopupDefault", 0) < 4) {
+                luaUi_.setRegistryDword("MswMenuHopup", hopupDefault);
+                luaUi_.setRegistryDword("MswMenuHopupDefault", 4);
             }
             // wide-screen (aspect) mode is persisted in the Lua registry
             // (newer scripts use "zoomMode", older AdvHD uses "KeepAspectRatio")
@@ -2533,6 +2537,7 @@ bool Host::doSaveSlot(int slot)
                           nativesave::nowTick());
     pendingShot_.clear();
     pendingShotW_ = pendingShotH_ = 0;
+    luaUi_.setLastSavedSlot(slot);
     refreshSlots();
     logf("save", "saved slot %d (%s)", slot, game_.currentScript().c_str());
     return true;

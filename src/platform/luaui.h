@@ -63,6 +63,9 @@ public:
 
     // Script entry points
     bool hasFunction(const char *name) const;
+    bool hasGlobal(const char *name) const;
+    // Remember the slot written by the last save (FindNewData tie-break).
+    void setLastSavedSlot(int slot);
     bool callVoid(const char *name);
     bool callMenuWindowMethod(const char *method);
     bool callInt(const char *name, int a);
