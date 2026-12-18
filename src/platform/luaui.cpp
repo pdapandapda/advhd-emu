@@ -1270,6 +1270,11 @@ static int ll_insertPreviewLayer(lua_State *L)
     l->w = (float)optNum(L, 4, 0);
     l->h = (float)optNum(L, 5, 0);
     l->visible = optBool(L, 6, true);
+    // Native insertPreviewLayer captures the live base frame as soon as the
+    // layer exists; scripts only call RequestPreview again to refresh (e.g.
+    // after "Default").  Without this the config preview stays blank.
+    l->previewRequested = true;
+    G->previewCapturePending = true;
     if (G->logOn) G->log("insertPreviewLayer %s/%s %gx%g visible=%d", setName, key, l->w, l->h, (int)l->visible);
     lua_pushboolean(L, 1);
     return 1;
@@ -2100,26 +2105,70 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
     return t;
 }
 
-// Glyph outline pass: same text rendered with TTF's outline thickness in the
-// edge colour; the fill pass is then drawn on top.  SDL_ttf draws the outline
-// in the foreground colour, so the two passes together give the native
-// "fill + edge colour" look (instead of the old hard offset drop shadow).
+// Glyph outline surface built from a mask rendered with the *same* layout as
+// the fill pass.  TTF_SetFontOutline() changes glyph advances / wrapping, so
+// rendering the edge pass with SDL_ttf's own outline produced different line
+// breaks from the fill pass and the outline drifted across wrapped lines (the
+// "shadow rectangles" artifact).  Instead render the text normally (white),
+// dilate its alpha into the edge colour and pad by `outline` pixels; callers
+// draw it at (dst - outline, dst - outline) exactly like before.
+static SDL_Surface *renderOutlineSurface(TTF_Font *f, const std::string &clean, int wrapW,
+                                         uint32_t rgba, int outline)
+{
+    if (!f || clean.empty()) return nullptr;
+    int er = (rgba >> 24) & 0xFF, eg = (rgba >> 16) & 0xFF, eb = (rgba >> 8) & 0xFF, ea = rgba & 0xFF;
+    if (ea == 0) ea = 255;
+    if (wrapW < 32) wrapW = 1800;
+    SDL_Color white{255, 255, 255, 255};
+    SDL_Surface *maskRaw = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), white, wrapW);
+    if (!maskRaw) return nullptr;
+    SDL_Surface *mask = SDL_ConvertSurfaceFormat(maskRaw, SDL_PIXELFORMAT_ABGR8888, 0);
+    SDL_FreeSurface(maskRaw);
+    if (!mask) return nullptr;
+    int o = outline;
+    int W = mask->w, H = mask->h;
+    SDL_Surface *edge = SDL_CreateRGBSurfaceWithFormat(0, W + 2 * o, H + 2 * o, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!edge) { SDL_FreeSurface(mask); return nullptr; }
+    SDL_LockSurface(edge);
+    SDL_LockSurface(mask);
+    memset(edge->pixels, 0, (size_t)edge->pitch * (size_t)edge->h);
+    const Uint8 *mp = (const Uint8 *)mask->pixels;
+    Uint8 *ep = (Uint8 *)edge->pixels;
+    int r2max = o * o + o;
+    for (int y = 0; y < H; ++y) {
+        const Uint8 *mrow = mp + (size_t)y * mask->pitch;
+        for (int x = 0; x < W; ++x) {
+            Uint8 a = mrow[(size_t)x * 4 + 3];
+            if (!a) continue;
+            int a2 = (int)a * ea / 255;
+            for (int dy = -o; dy <= o; ++dy) {
+                int ty = y + o + dy;
+                if (ty < 0 || ty >= edge->h) continue;
+                Uint8 *erow = ep + (size_t)ty * edge->pitch;
+                for (int dx = -o; dx <= o; ++dx) {
+                    if (dx * dx + dy * dy > r2max) continue;
+                    int tx = x + o + dx;
+                    if (tx < 0 || tx >= edge->w) continue;
+                    Uint8 *tp = erow + (size_t)tx * 4;
+                    tp[0] = (Uint8)er; tp[1] = (Uint8)eg; tp[2] = (Uint8)eb;
+                    if (a2 > tp[3]) tp[3] = (Uint8)a2;
+                }
+            }
+        }
+    }
+    SDL_UnlockSurface(mask);
+    SDL_UnlockSurface(edge);
+    SDL_FreeSurface(mask);
+    return edge;
+}
+
 SDL_Texture *LuaUIImpl::renderTextTextureOutlined(const std::string &raw, int px, uint32_t rgba, int wrapW, int outline)
 {
     std::string clean = cleanTextForRender(raw);
     if (clean.empty()) return nullptr;
     TTF_Font *f = getFont(px);
     if (!f) return nullptr;
-    SDL_Color col;
-    col.r = (rgba >> 24) & 0xFF;
-    col.g = (rgba >> 16) & 0xFF;
-    col.b = (rgba >> 8) & 0xFF;
-    col.a = rgba & 0xFF;
-    if (col.a == 0) col.a = 255;
-    if (wrapW < 32) wrapW = 1800;
-    TTF_SetFontOutline(f, outline);
-    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
-    TTF_SetFontOutline(f, 0);
+    SDL_Surface *surf = renderOutlineSurface(f, clean, wrapW, rgba, outline);
     if (!surf) return nullptr;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
     SDL_FreeSurface(surf);
@@ -2207,9 +2256,12 @@ SDL_Texture *LuaUIImpl::renderTextTextureBlurred(const std::string &raw, int px,
     col.a = rgba & 0xFF;
     if (col.a == 0) col.a = 255;
     if (wrapW < 32) wrapW = 1800;
-    if (outline > 0) TTF_SetFontOutline(f, outline);
-    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
-    if (outline > 0) TTF_SetFontOutline(f, 0);
+    SDL_Surface *surf = nullptr;
+    if (outline > 0) {
+        surf = renderOutlineSurface(f, clean, wrapW, rgba, outline);
+    } else {
+        surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+    }
     if (!surf) return nullptr;
     if (blur > 0) {
         SDL_Surface *conv = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_RGBA32, 0);
