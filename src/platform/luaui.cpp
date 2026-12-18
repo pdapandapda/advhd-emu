@@ -135,6 +135,7 @@ struct Layer {
     // lightweight animation registration (setAnimation / startAnimation / stopAnimation)
     std::unordered_map<std::string, std::vector<AnimKey>> animDefs;
     std::unordered_map<std::string, double> animPlaying;
+    std::unordered_map<std::string, float> animSpeed;
 };
 
 struct Transition {
@@ -563,6 +564,7 @@ struct LuaUIImpl {
     void drawLog(Layer *l, float ox, float oy, float alpha, float scx, float scy);
     void parseFontSetText(const std::vector<std::string> &args);
     void tickEffects(double dt);
+    void tickAnimations();
     void tickTransitions(double dt);
     void applyEffect(Effect &e, float *vals, int nvals, bool toLayer, Layer *l, SubLayer *sub);
 };
@@ -1653,20 +1655,37 @@ static int ll_updateTextColor(lua_State *L)
 }
 static int ll_noop(lua_State *L)
 {
+    if (G && G->logOn) {
+        lua_Debug ar;
+        const char *nm = "?";
+        if (lua_getstack(L, 0, &ar) && lua_getinfo(L, "n", &ar) && ar.name) nm = ar.name;
+        G->log("NOOP %s", nm);
+    }
     return 0;
 }
+// Keyframe animation recovered from the native engine (AdvHD_CN.exe
+// Layer::setAnimation / startAnimation):
+//   setAnimation(set, key, name, frame, time, flag):
+//     appends {frame, time, flag} to the named track; keys are sorted by time.
+//   startAnimation(set, key, name, speed, a, b):
+//     starts playback at the current time; speed is a percentage (100 normal).
+//     While playing, the layer shows the sublayer/frame of the last key whose
+//     time <= elapsed, i.e. PNA record index == frame.
+//   getAnimationState()/isAnimation(): true while playing, false once the last
+//   key is reached (or the animation was never started).
 static int ll_setAnimation(lua_State *L)
 {
-    // setAnimation(setName, key, animName, frame, time, flag)
     LayerSet *s; Layer *l;
     parseSetKey(L, 2, s, l);
     if (!l) return 0;
     const char *name = optStr(L, 4);
     AnimKey k;
-    k.frame = (float)optNum(L, 5, 0);
+    k.frame = (float)optInt(L, 5, 0);
     k.time = (float)optNum(L, 6, 0);
     k.flag = optInt(L, 7, 0);
-    l->animDefs[name].push_back(k);
+    auto &keys = l->animDefs[name];
+    keys.push_back(k);
+    std::sort(keys.begin(), keys.end(), [](const AnimKey &a, const AnimKey &b) { return a.time < b.time; });
     return 0;
 }
 static int ll_startAnimation(lua_State *L)
@@ -1675,7 +1694,18 @@ static int ll_startAnimation(lua_State *L)
     parseSetKey(L, 2, s, l);
     if (!l) return 0;
     const char *name = optStr(L, 4);
+    if (!l->animDefs.count(name)) return 0;
     l->animPlaying[name] = G->now;
+    float speed = (float)optNum(L, 5, 100);
+    l->animSpeed[name] = speed > 0.f ? speed / 100.f : 1.f;
+    // apply the first frame immediately (t = 0)
+    auto &keys = l->animDefs[name];
+    if (!keys.empty()) {
+        int f = (int)keys.front().frame;
+        if (l->pna && l->subs.size() > 1 && l->subIdx.count(f)) {
+            for (auto &sub : l->subs) sub.visible = (sub.id == f);
+        }
+    }
     return 0;
 }
 static int ll_stopAnimation(lua_State *L)
@@ -1683,7 +1713,9 @@ static int ll_stopAnimation(lua_State *L)
     LayerSet *s; Layer *l;
     parseSetKey(L, 2, s, l);
     if (!l) return 0;
-    l->animPlaying.erase(optStr(L, 4));
+    const char *name = optStr(L, 4);
+    l->animPlaying.erase(name);
+    l->animSpeed.erase(name);
     return 0;
 }
 static int ll_isAnimation(lua_State *L)
@@ -1699,21 +1731,24 @@ static int ll_getAnimationState(lua_State *L)
     LayerSet *s; Layer *l;
     parseSetKey(L, 2, s, l);
     const char *name = optStr(L, 4);
-    bool playing = l && l->animPlaying.find(name) != l->animPlaying.end();
-    if (!playing) { lua_pushboolean(L, 0); return 1; }
-    double t0 = l->animPlaying[name];
-    // state = 1 while playing, 0 once the keyframe list has finished (last
-    // keyframe flag == 0 marks the end; flag != 0 loops)
-    bool done = false;
-    auto it = l->animDefs.find(name);
-    if (it != l->animDefs.end() && !it->second.empty()) {
-        const auto &keys = it->second;
-        float lastT = keys.back().time;
-        bool loop = (keys.back().flag != 0);
-        if (!loop && G->now - t0 >= lastT && lastT > 0.f) done = true;
+    if (!l) { lua_pushboolean(L, 0); return 1; }
+    auto it = l->animPlaying.find(name);
+    if (it == l->animPlaying.end()) { lua_pushboolean(L, 0); return 1; }
+    auto dit = l->animDefs.find(name);
+    if (dit != l->animDefs.end() && !dit->second.empty()) {
+        float sp = 1.f;
+        auto sit = l->animSpeed.find(name);
+        if (sit != l->animSpeed.end()) sp = sit->second;
+        double elapsed = (G->now - it->second) * sp;
+        const auto &keys = dit->second;
+        if (keys.back().flag == 0 && elapsed >= keys.back().time + 1e-4) {
+            l->animPlaying.erase(it);
+            l->animSpeed.erase(name);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
     }
-    if (done) { l->animPlaying.erase(name); lua_pushboolean(L, 0); }
-    else lua_pushboolean(L, 1);
+    lua_pushboolean(L, 1);
     return 1;
 }
 static int ll_getLayerSize(lua_State *L)
@@ -1765,10 +1800,22 @@ static int ll_noopTrue(lua_State *L)
 }
 static int ll_noopBool(lua_State *L)
 {
+    if (G && G->logOn) {
+        lua_Debug ar;
+        const char *nm = "?";
+        if (lua_getstack(L, 0, &ar) && lua_getinfo(L, "n", &ar) && ar.name) nm = ar.name;
+        G->log("NOOP %s", nm);
+    }
     return 0;
 }
 static int ll_noop0(lua_State *L)
 {
+    if (G && G->logOn) {
+        lua_Debug ar;
+        const char *nm = "?";
+        if (lua_getstack(L, 0, &ar) && lua_getinfo(L, "n", &ar) && ar.name) nm = ar.name;
+        G->log("NOOP %s", nm);
+    }
     lua_pushnumber(L, 0);
     return 1;
 }
@@ -2136,6 +2183,34 @@ void LuaUIImpl::applyEffect(Effect &e, float *vals, int nvals, bool toLayer, Lay
     effectProgress(e, now, t);
     for (int i = 0; i < nvals && i < 4; ++i) vals[i] = e.base[i] + e.d[i] * t;
     (void)toLayer; (void)l; (void)sub;
+}
+
+void LuaUIImpl::tickAnimations()
+{
+    for (auto &sp : sets) {
+        for (auto &lp : sp->layers) {
+            Layer *l = lp.get();
+            for (auto &ap : l->animPlaying) {
+                auto dit = l->animDefs.find(ap.first);
+                if (dit == l->animDefs.end() || dit->second.empty()) continue;
+                float spd = 1.f;
+                auto sit = l->animSpeed.find(ap.first);
+                if (sit != l->animSpeed.end()) spd = sit->second;
+                double elapsed = (now - ap.second) * spd;
+                const auto &keys = dit->second;
+                int frame = (int)keys.front().frame;
+                for (auto &k : keys) {
+                    if ((double)k.time <= elapsed + 1e-4) frame = (int)k.frame;
+                    else break;
+                }
+                if (l->pna && l->subs.size() > 1 && l->subIdx.count(frame)) {
+                    for (auto &sub : l->subs) sub.visible = (sub.id == frame);
+                } else if (l->isText) {
+                    l->textFrame = frame;
+                }
+            }
+        }
+    }
 }
 
 void LuaUIImpl::tickEffects(double dt)
@@ -3964,6 +4039,7 @@ void LuaUI::update(double dt)
         d_->pendingPostMouseMove = false;
         onMouseMove(d_->mouseX, d_->mouseY);
     }
+    d_->tickAnimations();
     d_->tickEffects(dt);
     d_->tickTransitions(dt);
     // Per-frame script update: the native engine calls addFrame(setName, deltaMs)
