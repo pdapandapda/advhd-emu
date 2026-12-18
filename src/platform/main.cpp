@@ -53,12 +53,14 @@ struct Options {
     bool autoplay = false;
     double timeScale = 1.0;
     int autoChoice = 0;
+    std::vector<int> choicePick; // per-choice autoplay picks (test: --choice-pick)
     double autoDelay = 0.12;
     bool autoDelaySet = false;
     double choiceDelay = 0.05;
     double timerScale = 20.0;
     int titleAction = 0;
     double duration = 0;
+    bool noRender = false; // test helper: skip drawing (fast logic-only autoplay)
     double shotInterval = 1.0;
     bool noAudio = false;
     bool legacyUi = false;
@@ -147,6 +149,7 @@ private:
     bool luaPrevSkip_ = false;
     bool luaPrevAuto_ = false;
     bool choiceSnapSaved_ = false;
+    size_t choicePickIdx_ = 0; // next entry of --choice-pick
     bool luaSelectHandled_ = false; // choice menu is drawn/clicked by Lua UI
     bool luaSelectAvail_ = false;
     bool selectDataDirty_ = true;
@@ -3732,6 +3735,7 @@ void Host::renderToast()
 
 void Host::render()
 {
+    if (opts_.noRender) return;
     ++frameStamp_;
     if (useFrameTarget_ && frameTex_) SDL_SetRenderTarget(ren_, frameTex_);
     if (movieActive_) {
@@ -4016,6 +4020,19 @@ int Host::run()
                         }
                         if (opts_.verbose)
                             logf("ui", "choice menu: script=%d (%zu items)", (int)luaSelectHandled_, texts.size());
+                        // per-choice autoplay pick (walkthrough test harness)
+                        if (!texts.empty()) {
+                            int pick = opts_.autoChoice;
+                            if (choicePickIdx_ < opts_.choicePick.size()) pick = opts_.choicePick[choicePickIdx_];
+                            ++choicePickIdx_;
+                            if (pick < 0 || pick >= (int)texts.size()) pick = 0;
+                            game_.autoplayChoice = pick;
+                            if (opts_.verbose || !opts_.choicePick.empty()) {
+                                std::string all;
+                                for (auto &t : texts) { all += "["; all += t; all += "]"; }
+                                logf("ui", "choice #%zu pick=%d of %zu: %s", choicePickIdx_, pick, texts.size(), all.c_str());
+                            }
+                        }
                     }
                     std::string snap;
                     if (!game_.choices().empty() && game_.saveState(snap)) {
@@ -4297,6 +4314,7 @@ void printUsage(const char *argv0)
            "  --script <name>        start from this script instead of start.ws2\n"
            "  --autoplay             auto advance text / pick choices\n"
            "  --auto-choice <n>      choice index for autoplay (default 0)\n"
+           "  --choice-pick a,b,c    per-choice autoplay picks (falls back to --auto-choice)\n"
            "  --auto-delay <sec>     delay between messages in autoplay (default 0.12)\n"
            "  --choice-delay <sec>   delay before auto-picking a choice (default 0.05)\n"
            "  --timer-scale <x>      speed up waits in autoplay (default 20)\n"
@@ -4317,6 +4335,7 @@ void printUsage(const char *argv0)
            "  --rdrag <spec>         inject right-button drags (gesture tests, same format)\n"
            "  --movie-test <file>    play a movie file directly at startup (e.g. ED.DAT) and exit when done\n"
            "  --duration <sec>       quit after N seconds\n"
+           "  --no-render            skip drawing (fast logic-only autoplay test)\n"
            "  --shots <dir>          save periodic PNG screenshots to dir\n"
            "  --shot-interval <sec>  screenshot interval (default 1.0)\n"
            "  --width <w> --height <h>  window size (default 1280x720)\n"
@@ -4357,11 +4376,23 @@ int main(int argc, char **argv)
         else if (a == "--autosave-at") o.autosaveAt = atof(next().c_str());
         else if (a == "--autosave-slot") o.autoSaveSlot = atoi(next().c_str());
         else if (a == "--auto-choice") o.autoChoice = atoi(next().c_str());
+        else if (a == "--choice-pick") {
+            std::string spec = next();
+            size_t p = 0;
+            while (p <= spec.size()) {
+                size_t q = spec.find(',', p);
+                std::string it = spec.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                if (!it.empty()) o.choicePick.push_back(atoi(it.c_str()));
+                if (q == std::string::npos) break;
+                p = q + 1;
+            }
+        }
         else if (a == "--auto-delay") { o.autoDelay = atof(next().c_str()); o.autoDelaySet = true; }
         else if (a == "--choice-delay") o.choiceDelay = atof(next().c_str());
         else if (a == "--timer-scale") o.timerScale = atof(next().c_str());
         else if (a == "--title-action") o.titleAction = atoi(next().c_str());
         else if (a == "--duration") o.duration = atof(next().c_str());
+        else if (a == "--no-render") o.noRender = true;
         else if (a == "--shot-interval") o.shotInterval = atof(next().c_str());
         else if (a == "--width") o.width = atoi(next().c_str());
         else if (a == "--height") o.height = atoi(next().c_str());
