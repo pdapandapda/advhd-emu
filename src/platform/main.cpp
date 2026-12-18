@@ -3,6 +3,7 @@
 #include "nativesave.h"
 #include "movie.h"
 #include "luaui.h"
+#include "switch_launcher.h"
 #include "core/pna.h"
 #include "core/util.h"
 #include "core/vm.h"
@@ -27,10 +28,30 @@
 #include <sys/stat.h>
 #include <dirent.h>
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 namespace {
 
 const int SCREEN_W = 1920;
 const int SCREEN_H = 1080;
+
+#ifdef __SWITCH__
+// The Switch NWindow / EGL surface must match the console operation mode:
+// 1280x720 in handheld, 1920x1080 when docked (TV).  Any other size is
+// cropped by the compositor on the 720p handheld panel.
+inline void switchNativeSize(int &w, int &h)
+{
+    if (appletGetOperationMode() == AppletOperationMode_Handheld) {
+        w = 1280;
+        h = 720;
+    } else {
+        w = 1920;
+        h = 1080;
+    }
+}
+#endif
 
 struct Options {
     std::string gameDir;
@@ -65,6 +86,7 @@ struct Options {
     bool noAudio = false;
     bool legacyUi = false;
     bool fullscreen = false;
+    bool launcher = false;
     bool noTypewriter = false;
     bool logMessages = false;
     bool verbose = false;
@@ -197,6 +219,14 @@ private:
     bool useFrameTarget_ = false;
     int aspectMode_ = 0; // 0 letterbox, 1 full stretch, 2 side cut (cover), 3 no scaling
     int lastOutW_ = 0, lastOutH_ = 0;
+    int switchMode_ = -1;     // last applet operation mode seen (Switch)
+    void syncSwitchWindowSize();
+    // Switch native touch -> left mouse emulation
+    Uint32 touchFingerId_ = 0;
+    bool touchActive_ = false;
+    bool touchWaitRelease_ = false;
+    float touchLastNx_ = 0.f, touchLastNy_ = 0.f;
+    void pumpSwitchTouch();
     int scriptedEvents_ = 0; // scripted test events carry logical coords already
 
     // body text state
@@ -463,6 +493,11 @@ bool Host::init()
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland");
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+#ifdef __SWITCH__
+    // Touch is pumped natively into mouse events by pumpSwitchTouch();
+    // disable SDL's own touch->mouse synthesis so a tap is not delivered twice.
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         if (preferWayland) {
             SDL_SetHint(SDL_HINT_VIDEODRIVER, "x11");
@@ -506,11 +541,18 @@ bool Host::init()
     // SDL's GLES renderer keeps pre-set SDL_GL context attributes (ES 3.0)
     // only when the window already has that flag (otherwise it resets to ES 2).
     // Fall back to a plain window when the video driver has no GL support.
+    int winW = opts_.width, winH = opts_.height;
+#ifdef __SWITCH__
+    // Ignore --width/--height on Switch: the swap chain has to be exactly the
+    // operation mode resolution (handheld 720p, TV 1080p).
+    switchNativeSize(winW, winH);
+    logf("ui", "Switch window size %dx%d (operation mode=%d)", winW, winH, (int)appletGetOperationMode());
+#endif
     {
         Uint32 wflags = SDL_WINDOW_RESIZABLE;
         if (req != "software") {
             win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                    opts_.width, opts_.height, wflags | SDL_WINDOW_OPENGL);
+                                    winW, winH, wflags | SDL_WINDOW_OPENGL);
             if (!win_) {
                 SDL_ClearError();
                 SDL_GL_ResetAttributes();
@@ -518,7 +560,7 @@ bool Host::init()
         }
         if (!win_) {
             win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                    opts_.width, opts_.height, wflags);
+                                    winW, winH, wflags);
         }
         if (!win_) {
             fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -657,6 +699,12 @@ bool Host::init()
         return false;
     }
     const char *fontCandidates[] = {
+#ifdef __SWITCH__
+        "romfs:/fonts/NotoSansCJK-Regular.ttc",
+        "sdmc:/switch/advhd-emu/fonts/NotoSansCJK-Regular.ttc",
+        "sdmc:/switch/advhd-emu/fonts/NotoSansCJK-Bold.ttc",
+        "sdmc:/switch/fonts/NotoSansCJK-Regular.ttc",
+#endif
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -669,7 +717,12 @@ bool Host::init()
     for (auto p : fontCandidates)
         if (fileExists(p)) { fontPath = p; break; }
     if (fontPath.empty()) {
+#ifdef __SWITCH__
+        fprintf(stderr, "no CJK font found (expected romfs:/fonts/NotoSansCJK-Regular.ttc "
+                        "or sdmc:/switch/advhd-emu/fonts/NotoSansCJK-Regular.ttc)\n");
+#else
         fprintf(stderr, "no CJK font found\n");
+#endif
         return false;
     }
     fontBody_ = TTF_OpenFont(fontPath.c_str(), 34);
@@ -1526,12 +1579,132 @@ void Host::setLogicalSize(int w, int h)
     logf("ui", "logical canvas %dx%d", w, h);
 }
 
+void Host::syncSwitchWindowSize()
+{
+#ifdef __SWITCH__
+    if (!win_) return;
+    int nw = 1280, nh = 720;
+    switchNativeSize(nw, nh);
+    const int mode = (int)appletGetOperationMode();
+    if (mode != switchMode_) {
+        switchMode_ = mode;
+        logf("ui", "Switch operation mode=%d native=%dx%d", mode, nw, nh);
+    }
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(win_, &ww, &wh);
+    if (ww == nw && wh == nh) return;
+    SDL_SetWindowSize(win_, nw, nh);
+    SDL_SetWindowPosition(win_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    lastOutW_ = lastOutH_ = 0;
+    logf("ui", "Switch window %dx%d -> %dx%d", ww, wh, nw, nh);
+    notifyScreenChanged();
+#endif
+}
+
+void Host::pumpSwitchTouch()
+{
+#ifdef __SWITCH__
+    if (!win_) return;
+    HidTouchScreenState state = {};
+    hidGetTouchScreenStates(&state, 1);
+    const int count = state.count;
+
+    auto clampPx = [&](float nx, float ny, int &px, int &py) {
+        int ww = 1280, wh = 720;
+        SDL_GetWindowSize(win_, &ww, &wh);
+        if (ww <= 0) ww = 1280;
+        if (wh <= 0) wh = 720;
+        px = std::max(0, std::min(ww - 1, (int)std::lround(nx * (float)ww)));
+        py = std::max(0, std::min(wh - 1, (int)std::lround(ny * (float)wh)));
+    };
+    auto sendMotion = [&](int px, int py, Uint32 stateMask) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = SDL_MOUSEMOTION;
+        ev.motion.windowID = SDL_GetWindowID(win_);
+        ev.motion.which = 0;
+        ev.motion.state = stateMask;
+        ev.motion.x = px;
+        ev.motion.y = py;
+        handleEvent(ev);
+    };
+    auto sendButton = [&](bool down, int px, int py) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+        ev.button.windowID = SDL_GetWindowID(win_);
+        ev.button.which = 0;
+        ev.button.button = SDL_BUTTON_LEFT;
+        ev.button.state = down ? SDL_PRESSED : SDL_RELEASED;
+        ev.button.clicks = 1;
+        ev.button.x = px;
+        ev.button.y = py;
+        handleEvent(ev);
+    };
+    auto releaseTouch = [&]() {
+        int px = 0, py = 0;
+        clampPx(touchLastNx_, touchLastNy_, px, py);
+        sendMotion(px, py, 0);
+        sendButton(false, px, py);
+        touchActive_ = false;
+        logf("ui", "Switch touch up (%d,%d)", px, py);
+    };
+
+    const HidTouchState *h = nullptr;
+    if (touchActive_) {
+        for (int i = 0; i < count; ++i) {
+            if (state.touches[i].finger_id == touchFingerId_) { h = &state.touches[i]; break; }
+        }
+        if (!h) {
+            // Tracked finger lifted: release the mouse button.  If another
+            // finger is still down, wait for all fingers up before clicking again.
+            releaseTouch();
+            touchWaitRelease_ = count > 0;
+            return;
+        }
+    } else {
+        if (count <= 0) {
+            touchWaitRelease_ = false;
+            return;
+        }
+        if (touchWaitRelease_) return;
+        h = &state.touches[0];
+        touchFingerId_ = h->finger_id;
+    }
+
+    // Touchscreen panel is always 1280x720 regardless of console mode; map
+    // normalized coordinates onto the current window/output rectangle.
+    float nx = std::max(0.0f, std::min(1.0f, (float)h->x / 1280.0f));
+    float ny = std::max(0.0f, std::min(1.0f, (float)h->y / 720.0f));
+    int px = 0, py = 0;
+    clampPx(nx, ny, px, py);
+    if (!touchActive_) {
+        touchActive_ = true;
+        touchLastNx_ = nx;
+        touchLastNy_ = ny;
+        sendMotion(px, py, 0);
+        sendButton(true, px, py);
+        logf("ui", "Switch touch down (%d,%d)", px, py);
+    } else if (nx != touchLastNx_ || ny != touchLastNy_) {
+        touchLastNx_ = nx;
+        touchLastNy_ = ny;
+        sendMotion(px, py, SDL_BUTTON_LMASK);
+    }
+#endif
+}
+
 void Host::computePresentRect(int ow, int oh, SDL_Rect &dst) const
 {
     if (ow <= 0 || oh <= 0) { dst = SDL_Rect{0, 0, 0, 0}; return; }
     // 宽屏模式 only applies to borderless fullscreen ([无边框窗口]); windowed
     // mode always scales the frame uniformly to the window (letterboxed).
+#ifdef __SWITCH__
+    // The console screen is fixed: always fit the logical canvas so nothing
+    // is cropped (handheld 720p / TV 1080p output, down/up-scaled uniformly).
+    int mode = 0;
+#else
     int mode = cfg_.fullscreen ? aspectMode_ : 0;
+#endif
     if (mode == 1) {
         // 全尺寸: stretch the 1920x1080 frame to the whole window
         dst = SDL_Rect{0, 0, ow, oh};
@@ -1604,6 +1777,16 @@ void Host::notifyScreenChanged()
 void Host::applyWindowSize(int w, int h)
 {
     if (!win_) return;
+#ifdef __SWITCH__
+    // Script requests ("全高清" 1920x1080 / "通常" 1280x720) must not resize
+    // the Switch swap chain away from the operation-mode resolution, or the
+    // 720p handheld panel shows a cropped 1080p frame.  The logical canvas is
+    // scaled to the real output in presentFrame() instead.
+    logf("ui", "window size request %dx%d ignored on Switch (output fixed by console mode)", w, h);
+    syncSwitchWindowSize();
+    notifyScreenChanged();
+    return;
+#else
     if (cfg_.fullscreen) return; // game size is for windowed mode only
     // clamp to the usable display area keeping the 16:9 ratio ("如果屏幕尺寸
     // 未达到规定要求，将自动调整为最接近的尺寸")
@@ -1622,6 +1805,7 @@ void Host::applyWindowSize(int w, int h)
     SDL_SetWindowPosition(win_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     logf("ui", "window size -> %dx%d", w, h);
     notifyScreenChanged();
+#endif
 }
 
 void Host::applyConfig(bool applyFullscreen)
@@ -1629,7 +1813,12 @@ void Host::applyConfig(bool applyFullscreen)
     game_.autoplayMsgDelay = cfg_.autoDelayCs / 100.0;
     if (audioOk_) applyAudioVolumes();
     if (applyFullscreen && win_) {
+#ifndef __SWITCH__
+        // On Switch the window always covers the whole console screen; SDL's
+        // desktop-fullscreen path would switch the NWindow to 1920x1080 even
+        // in handheld mode.
         SDL_SetWindowFullscreen(win_, cfg_.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+#endif
     }
 }
 
@@ -3950,9 +4139,13 @@ void Host::saveScreenshot(const std::string &path)
 int Host::run()
 {
     double last = nowSec();
+    bool firstFrame = false;
+    double lastBeat = last;
     while (running_) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) handleEvent(ev);
+        pumpSwitchTouch();
+        syncSwitchWindowSize();
 
         double now = nowSec();
         double dt = now - last;
@@ -4380,6 +4573,17 @@ int Host::run()
 
         render();
         SDL_RenderPresent(ren_);
+        if (!firstFrame) {
+            firstFrame = true;
+            logf("host", "first frame presented (state=%d title=%d lua=%d)", (int)game_.state(),
+                 (int)inTitle_, (int)luaReady_);
+        }
+        if (now - lastBeat >= 5.0) {
+            lastBeat = now;
+            logf("host", "heartbeat t=%.1fs state=%d title=%d lua=%d paused=%d script=%s", now - startTime_,
+                 (int)game_.state(), (int)inTitle_, (int)luaReady_, (int)luaPaused_,
+                 game_.currentScript().c_str());
+        }
 
         if (!opts_.shotsDir.empty() && now - lastShot_ >= opts_.shotInterval) {
             lastShot_ = now;
@@ -4452,6 +4656,8 @@ void printUsage(const char *argv0)
 {
     printf("AdvHD emulator (SDL2) - runs AdvHD .arc visual novels\n"
            "usage: %s <gameDir> [options]      (also: --game <gameDir>)\n"
+           "  --launcher             show the built-in game selector instead of a path\n"
+           "                         (Switch NRO enters it automatically with no game arg)\n"
            "  --script <name>        start from this script instead of start.ws2\n"
            "  --autoplay             auto advance text / pick choices\n"
            "  --auto-choice <n>      choice index for autoplay (default 0)\n"
@@ -4492,15 +4698,45 @@ void printUsage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+#ifdef __SWITCH__
+    // Mount the NRO's romfs (embedded CJK font) before anything tries to
+    // read romfs:/ paths.  sdmc is normally mounted by the loader, but make
+    // sure it is usable for the boot log and launcher config.
+    const Result rRomfs = romfsInit();
+    std::atexit([]() { romfsExit(); });
+    {
+        struct stat sdmc_st = {};
+        if (stat("sdmc:/", &sdmc_st) != 0) fsdevMountSdmc();
+    }
+    // Live logs over nxlink when a listener is active (nxlink -s); otherwise
+    // (hbmenu launch) write to sdmc:/advhd-emu-run.log so stderr is not lost.
+    socketInitializeDefault();
+    const int nxfd = nxlinkStdio();
+    if (nxfd < 0) {
+        std::freopen("sdmc:/advhd-emu-run.log", "w", stdout);
+        std::freopen("sdmc:/advhd-emu-run.log", "a", stderr);
+    }
+    advhd::BootLog("=== advhd-emu main start (romfsInit=0x%08x nxlink=%d) ===", (unsigned)rRomfs, nxfd);
+    for (int i = 0; i < argc; ++i)
+        advhd::BootLog("argv[%d]=%s", i, argv[i] ? argv[i] : "(null)");
+#endif
     Options o;
     const char *envGame = getenv("ADVHD_GAME");
-    if (envGame) o.gameDir = envGame;
+    if (envGame && *envGame) o.gameDir = envGame;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--game") o.gameDir = next();
-        else if (!a.empty() && a[0] != '-' && o.gameDir.empty()) o.gameDir = a;
+        else if (a == "--launcher" || a == "-l") o.launcher = true;
+        else if (!a.empty() && a[0] != '-' && o.gameDir.empty()) {
+#ifdef __SWITCH__
+            // Some loaders pass the NRO path itself as argv[1]; ignore it.
+            if (!endsWithCI(a, ".nro")) o.gameDir = a;
+#else
+            o.gameDir = a;
+#endif
+        }
         else if (a == "--script") o.script = next();
         else if (a == "--dump-script") o.dumpScript = next();
         else if (a == "--shots") o.shotsDir = next();
@@ -4552,6 +4788,33 @@ int main(int argc, char **argv)
 
     g_logLevel = o.verbose ? 2 : 1;
 
+    // Built-in game selector frontend (same NRO/binary): on Switch it is the
+    // default when no game directory was supplied; on desktop --launcher opts in.
+    bool wantLauncher = false;
+    if (o.gameDir.empty()) {
+#ifdef __SWITCH__
+        wantLauncher = true;
+#else
+        if (o.launcher) wantLauncher = true;
+#endif
+    }
+    if (wantLauncher) {
+        advhd::LauncherConfig lcfg = advhd::LoadLauncherConfig();
+        std::string picked;
+        advhd::BootLog("launcher: start (cwd config renderer=[%s] last=[%s])", lcfg.renderer.c_str(),
+                       lcfg.last_target.c_str());
+        if (!advhd::RunLauncher(picked, lcfg)) {
+            advhd::BootLog("launcher: exited without selection");
+            return 0;
+        }
+        advhd::BootLog("launcher: picked=[%s] renderer=[%s]", picked.c_str(), lcfg.renderer.c_str());
+        o.gameDir = picked;
+        // Launcher renderer is only the default; an explicit --renderer (or
+        // ADVHD_RENDERER) still wins, and "auto" leaves config.txt in charge.
+        if (o.renderer.empty() && !lcfg.renderer.empty() && lcfg.renderer != "auto")
+            o.renderer = lcfg.renderer;
+    }
+
     if (o.gameDir.empty()) {
         fprintf(stderr, "please specify <gameDir>\n");
         printUsage(argv[0]);
@@ -4561,6 +4824,7 @@ int main(int argc, char **argv)
 
     Game game;
     if (!game.init(o.gameDir)) {
+        advhd::BootLog("game.init failed: %s", o.gameDir.c_str());
         fprintf(stderr, "failed to init game from %s\n", o.gameDir.c_str());
         return 1;
     }
@@ -4581,7 +4845,10 @@ int main(int argc, char **argv)
     }
 
     Host host(game, o);
-    if (!host.init()) return 1;
+    if (!host.init()) {
+        advhd::BootLog("host.init failed");
+        return 1;
+    }
 
     if (!o.script.empty()) {
         logf("host", "starting script %s", o.script.c_str());

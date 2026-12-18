@@ -18,3 +18,7 @@ lua_registry.txt
 
 # Screenshots (contain game artwork; keep locally only)
 docs/*.png
+build-switch/
+
+# local build check
+build-test/

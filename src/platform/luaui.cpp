@@ -2047,7 +2047,19 @@ TTF_Font *LuaUIImpl::getFont(int px)
     if (px < 6) px = 6;
     auto it = fonts.find(px);
     if (it != fonts.end()) return it->second;
+    if (fontPath.empty()) {
+        static bool warnedMissing = false;
+        if (!warnedMissing) { warnedMissing = true; log("UI text disabled: no CJK font found"); }
+        return nullptr;
+    }
     TTF_Font *f = TTF_OpenFont(fontPath.c_str(), px);
+    if (!f) {
+        static bool warnedOpen = false;
+        if (!warnedOpen) {
+            warnedOpen = true;
+            log("TTF_OpenFont(%s, %d) failed: %s", fontPath.c_str(), px, TTF_GetError());
+        }
+    }
     fonts[px] = f;
     return f;
 }
@@ -4533,6 +4545,12 @@ bool LuaUI::init(ResourceManager &res, const std::string &gameDir, const std::st
 
     // pick CJK font
     const char *fontCandidates[] = {
+#ifdef __SWITCH__
+        "romfs:/fonts/NotoSansCJK-Regular.ttc",
+        "sdmc:/switch/advhd-emu/fonts/NotoSansCJK-Regular.ttc",
+        "sdmc:/switch/advhd-emu/fonts/NotoSansCJK-Bold.ttc",
+        "sdmc:/switch/fonts/NotoSansCJK-Regular.ttc",
+#endif
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -4543,6 +4561,8 @@ bool LuaUI::init(ResourceManager &res, const std::string &gameDir, const std::st
     };
     for (auto p : fontCandidates)
         if (fileExists(p)) { d_->fontPath = p; break; }
+    if (d_->fontPath.empty()) d_->log("no CJK font found for UI text");
+    else d_->log("UI font: %s", d_->fontPath.c_str());
 
     lua_State *L = luaL_newstate();
     if (!L) {

@@ -51,6 +51,25 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
 ```
 
+### Nintendo Switch（NRO）
+
+需要 devkitPro（devkitA64 + libnx + switch SDL2/SDL2_image/SDL2_mixer/SDL2_ttf + FFmpeg portlibs）。
+构建时会自动把找到的 CJK 字体打包进 romfs（`fonts/NotoSansCJK-Regular.ttc`，可用
+`-DADVHD_SWITCH_FONT=/path/to/font.ttc` 覆盖）：
+
+```bash
+cmake -S . -B build-switch \
+  -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-switch -j8
+# 产物: build-switch/advhd-emu.nro
+```
+
+NRO 使用方式：把 NRO 放到 `sdmc:/switch/advhd-emu/advhd-emu.nro`，把游戏目录放到
+`sdmc:/switch/advhd-emu/game/`（含 `.arc` 文件；也支持 `data/` 或直接放在
+`sdmc:/switch/advhd-emu/` 下，启动时会自动查找），存档/配置默认写在游戏目录里。
+没有嵌入字体时可把任意 CJK TTF/TTC 放到 `sdmc:/switch/advhd-emu/fonts/NotoSansCJK-Regular.ttc`。
+
 ## 运行
 
 ```bash

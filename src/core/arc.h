@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -26,6 +27,9 @@ public:
 
     bool open(const std::string &path);
     const ArcEntry *find(const std::string &lowerName) const;
+    // Read one index entry's bytes.  Desktop copies from the mmap()ed file;
+    // Switch seeks in the open archive so huge archives never sit in RAM.
+    bool readEntry(const ArcEntry &e, std::vector<uint8_t> &out) const;
     const uint8_t *data() const { return data_; }
     size_t dataSize() const { return size_; }
     const std::string &path() const { return path_; }
@@ -38,6 +42,7 @@ private:
     std::string baseName_;
     uint8_t *data_ = nullptr;
     size_t size_ = 0;
+    mutable std::FILE *fp_ = nullptr; // Switch only: open archive file
     std::vector<ArcEntry> entries_;
     std::unordered_map<std::string, size_t> index_;
 };

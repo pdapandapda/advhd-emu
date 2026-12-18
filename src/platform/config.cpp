@@ -38,13 +38,21 @@ bool ensureDir(const std::string &path)
     if (path[0] == '/') {
         cur = "/";
         i = 1;
+    } else {
+        // libnx fsdev path such as "sdmc:/switch/...": the device root itself
+        // cannot be created, start creating below it.
+        size_t colon = path.find(':');
+        if (colon != std::string::npos && colon + 1 < path.size() && path[colon + 1] == '/') {
+            cur = path.substr(0, colon + 2);
+            i = colon + 2;
+        }
     }
     while (i <= path.size()) {
         size_t j = path.find('/', i);
         std::string part = path.substr(i, j == std::string::npos ? std::string::npos : j - i);
         if (!part.empty()) {
             if (cur.empty()) cur = part;
-            else if (cur == "/") cur += part;
+            else if (!cur.empty() && cur.back() == '/') cur += part;
             else cur += "/" + part;
             if (mkdir(cur.c_str(), 0755) != 0) {
                 struct stat st;
@@ -77,6 +85,9 @@ std::string resolveDataDir(const std::string &gameDir, const std::string &overri
         }
     }
     std::string base;
+#ifdef __SWITCH__
+    base = "sdmc:/switch/advhd-emu/data";
+#else
     const char *xdg = getenv("XDG_DATA_HOME");
     if (xdg && *xdg) {
         base = xdg;
@@ -84,6 +95,7 @@ std::string resolveDataDir(const std::string &gameDir, const std::string &overri
         const char *home = getenv("HOME");
         base = std::string(home && *home ? home : ".") + "/.local/share";
     }
+#endif
     std::string name = gameDir;
     while (!name.empty() && name.back() == '/') name.pop_back();
     size_t sl = name.find_last_of('/');
