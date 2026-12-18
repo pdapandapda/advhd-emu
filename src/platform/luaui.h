@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include <SDL.h>
 
@@ -35,6 +36,10 @@ public:
         // A per-channel volume changed (RequestVolumeUpdate(kind)).
         std::function<void(const std::string &kind)> onVolumeUpdate;
         std::function<std::string(int)> onSelectText;
+        // Script-driven choice menu (select window): invoked with the 0-based
+        // choice index when the player clicks a select button built by
+        // legacygame.lua's initSelect() / SelWnd001... layers.
+        std::function<void(int)> onSelectItem;
         std::function<void(const std::string &)> onOpenUrl;
         // Shared game variables / flags (VM bridge)
         std::function<double(int)> onGetVariable;
@@ -80,6 +85,15 @@ public:
     // Right-button swipe gesture fired: calls the script's onGesture("system", 0, dir, ...)
     // dir: 0=up, 1=right, 2=down, 3=left.
     bool callOnGesture(int dir);
+    // Script-driven choice UI: build the game's native-style select window
+    // (initSelect + SelWnd/SelTxt layers from the Lua suite).  Returns false
+    // when the loaded scripts don't provide initSelect (host falls back to its
+    // own simple choice boxes).
+    bool startSelectMenu(const std::vector<std::string> &texts);
+    void clearSelectMenu();
+    bool scriptSelectActive() const;
+    // Index of the script-drawn select button under logical (x,y), or -1.
+    int selectItemAt(int x, int y) const;
     // Per-frame gesture overlay hint state (pushed into updateOverlay()).
     void setGestureOverlay(int dir, bool active, int elapsedMs);
 

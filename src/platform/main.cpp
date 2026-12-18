@@ -147,6 +147,7 @@ private:
     bool luaPrevSkip_ = false;
     bool luaPrevAuto_ = false;
     bool choiceSnapSaved_ = false;
+    bool luaSelectHandled_ = false; // choice menu is drawn/clicked by Lua UI
     bool luaSelectAvail_ = false;
     bool selectDataDirty_ = true;
     int selectRefreshFrames_ = 0;
@@ -943,6 +944,9 @@ bool Host::init()
             syncLuaVolume(kind);
             applyAudioVolumes();
             if (!cfgPath_.empty()) cfg_.save(cfgPath_);
+        };
+        cb.onSelectItem = [this](int idx) {
+            if (game_.state() == RunState::WaitingChoice) game_.choose(idx);
         };
         cb.onSelectText = [this](int n) -> std::string {
             switch (n) {
@@ -1932,6 +1936,18 @@ void Host::handleEvent(const SDL_Event &ev)
             if (ev.button.button == SDL_BUTTON_LEFT) consumed = true;
         }
         if (luaReady_) consumed = luaUi_.onMouseDown((int)lx, (int)ly, ev.button.button) || consumed;
+        // Script-drawn choice window (SelWnd layers): pick the choice under
+        // the cursor even though the script's own button event mapping uses
+        // native sublayer ids we don't reproduce exactly.
+        if (ev.button.button == SDL_BUTTON_LEFT && luaSelectHandled_ &&
+            game_.state() == RunState::WaitingChoice) {
+            int idx = luaUi_.selectItemAt((int)lx, (int)ly);
+            if (idx >= 0 && idx < (int)game_.choices().size()) {
+                if (opts_.verbose) logf("ui", "choice picked %d (script select window)", idx);
+                game_.choose(idx);
+            }
+            consumes = true;
+        }
         }
         if (ev.button.button == SDL_BUTTON_LEFT) {
             mouseDown_ = true;
@@ -2010,6 +2026,7 @@ void Host::onPrimaryClick()
         return;
     }
     if (st == RunState::WaitingChoice) {
+        if (luaSelectHandled_) return; // Lua select window handles its own clicks
         // hit test choice buttons
         const auto &ch = game_.choices();
         int boxW = 1000, boxH = 72, gap = 20;
@@ -3730,7 +3747,7 @@ void Host::render()
         renderScene();
         bool luaMsgDraw = luaReady_ && luaMsgOpen_ && luaUi_.hasMessageWindow();
         if (game_.textVisible() && !luaMsgDraw) renderMessage();
-        if (game_.state() == RunState::WaitingChoice) renderChoices();
+        if (game_.state() == RunState::WaitingChoice && !luaSelectHandled_) renderChoices();
         if (luaReady_ && !capturingShot_) luaUi_.render();
     }
     if (!luaReady_)
@@ -3979,6 +3996,21 @@ int Host::run()
             if (game_.state() == RunState::WaitingChoice) {
                 if (!choiceSnapSaved_) {
                     choiceSnapSaved_ = true;
+                    // Show the game's own select window (SelWnd/SelTxt layers
+                    // built by legacygame.lua initSelect) instead of the host's
+                    // simple fallback boxes.
+                    if (!game_.choices().empty()) {
+                        std::vector<std::string> texts;
+                        texts.reserve(game_.choices().size());
+                        for (auto &c : game_.choices()) texts.push_back(c.text);
+                        luaSelectHandled_ = luaUi_.startSelectMenu(texts);
+                        if (!luaUi_.ok()) {
+                            logf("lua", "initSelect error: %s", luaUi_.lastError().c_str());
+                            luaSelectHandled_ = false;
+                        }
+                        if (opts_.verbose)
+                            logf("ui", "choice menu: script=%d (%zu items)", (int)luaSelectHandled_, texts.size());
+                    }
                     std::string snap;
                     if (!game_.choices().empty() && game_.saveState(snap)) {
                         ensureDir(dataDir_ + "/saves");
@@ -3994,6 +4026,10 @@ int Host::run()
                 }
             } else {
                 choiceSnapSaved_ = false;
+                if (luaSelectHandled_) {
+                    luaUi_.clearSelectMenu();
+                    luaSelectHandled_ = false;
+                }
             }
             if (selectDataDirty_) {
                 selectDataDirty_ = false;
@@ -4251,7 +4287,7 @@ int dumpScript(ResourceManager &res, const std::string &name)
 void printUsage(const char *argv0)
 {
     printf("AdvHD emulator (SDL2) - runs AdvHD .arc visual novels\n"
-           "usage: %s --game <gameDir> [options]\n"
+           "usage: %s <gameDir> [options]      (also: --game <gameDir>)\n"
            "  --script <name>        start from this script instead of start.ws2\n"
            "  --autoplay             auto advance text / pick choices\n"
            "  --auto-choice <n>      choice index for autoplay (default 0)\n"
@@ -4298,6 +4334,7 @@ int main(int argc, char **argv)
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--game") o.gameDir = next();
+        else if (!a.empty() && a[0] != '-' && o.gameDir.empty()) o.gameDir = a;
         else if (a == "--script") o.script = next();
         else if (a == "--dump-script") o.dumpScript = next();
         else if (a == "--shots") o.shotsDir = next();
@@ -4338,7 +4375,7 @@ int main(int argc, char **argv)
     g_logLevel = o.verbose ? 2 : 1;
 
     if (o.gameDir.empty()) {
-        fprintf(stderr, "please specify --game <gameDir>\n");
+        fprintf(stderr, "please specify <gameDir>\n");
         printUsage(argv[0]);
         return 1;
     }

@@ -54,7 +54,7 @@ cmake --build build -j8
 ## 运行
 
 ```bash
-./build/advhd-emu --game "/mnt/E/PC/WillPlus/Yukan madam club"
+./build/advhd-emu "/mnt/E/PC/WillPlus/Yukan madam club"   # 也兼容 --game <dir>
 ```
 
 窗口大小默认 1280x720（逻辑分辨率 1920x1080，可自由缩放）。

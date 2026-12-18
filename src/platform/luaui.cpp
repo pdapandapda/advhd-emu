@@ -205,6 +205,8 @@ struct LuaUIImpl {
     std::unordered_map<std::string, int> registry;
     bool registryDirty = false;
     int lastSavedSlot = -1; // most recent in-process save (NEW badge tie-break)
+    bool scriptSelectActive = false; // Lua select window currently on screen
+    std::vector<std::string> selectTexts; // current choice labels (select window)
     std::vector<std::string> logLines;
     std::vector<std::string> logVoices; // parallel to logLines: voice file for backlog replay
     std::unordered_map<std::string, int> logHeightCache;
@@ -1456,9 +1458,10 @@ static void addEffect(std::vector<Effect> &list, lua_State *L, int base)
     e.dur = optNum(L, base + 7, 0) / 1000.0;   // script durations are milliseconds
     e.delay = optNum(L, base + 8, 0) / 1000.0;
     e.extra = optInt(L, base + 9, 0);
-    // replace same-name effect
+    // replace same-name *same-type* effect (a named effect such as "SelDisp"
+    // can carry independent POS + COLOR tracks that run together)
     for (auto &old : list) {
-        if (old.name == e.name) { old = e; return; }
+        if (old.name == e.name && old.type == e.type) { old = e; return; }
     }
     list.push_back(e);
 }
@@ -1485,7 +1488,7 @@ static void addSubLayerEffect(std::vector<Effect> &list, lua_State *L)
     e.delay = optNum(L, 13, 0) / 1000.0;
     e.extra = optInt(L, 14, 0);
     for (auto &old : list) {
-        if (old.name == e.name) { old = e; return; }
+        if (old.name == e.name && old.type == e.type) { old = e; return; }
     }
     list.push_back(e);
 }
@@ -1865,6 +1868,13 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     dst.y = (int)oy;
     dst.w = (int)(tw * l->textScale * scx);
     dst.h = (int)(th * l->textScale * scy);
+    // Select-window labels (SelTxtNNN, created via insertTextLayer by
+    // legacygame.lua) are full-width rows; the native text layer centers the
+    // string horizontally and vertically inside the row box.
+    if (lowerAscii(l->key).rfind("seltxt", 0) == 0 && l->w > 0.f && l->h > 0.f) {
+        dst.x = (int)(ox + (l->w * scx - dst.w) * 0.5f);
+        dst.y = (int)(oy + (l->h * scy - dst.h) * 0.5f);
+    }
     Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
     // soft drop shadow for readability
     SDL_Rect sh{dst.x + 2, dst.y + 2, dst.w, dst.h};
@@ -2538,7 +2548,18 @@ static int cf_RequestVolumeUpdate(lua_State *L)
     }
     return 0;
 }
-static int cf_SelectItem(lua_State *L) { return 0; }
+static int cf_SelectItem(lua_State *L)
+{
+    // LegacyGame__lua_SelectItem(index): the script's select window button was
+    // clicked; index is 0-based (button event 101 + index).
+    int idx = optInt(L, 1, -1);
+    if (G && G->logOn) G->log("SelectItem(%d)", idx);
+    if (G && G->scriptSelectActive && idx >= 0) {
+        G->scriptSelectActive = false;
+        if (G->cb.onSelectItem) G->cb.onSelectItem(idx);
+    }
+    return 0;
+}
 static int cf_SetLoadProc(lua_State *L) { return 0; }
 static int cf_SetSaveComment(lua_State *L) { return 0; }
 static int cf_PostMouseMove(lua_State *L) { return 0; }
@@ -3993,6 +4014,105 @@ bool LuaUI::hasGlobal(const char *name) const
 void LuaUI::setLastSavedSlot(int slot)
 {
     if (d_) d_->lastSavedSlot = slot;
+}
+
+bool LuaUI::scriptSelectActive() const
+{
+    return d_ && d_->scriptSelectActive;
+}
+
+bool LuaUI::startSelectMenu(const std::vector<std::string> &texts)
+{
+    if (!d_ || !d_->L || texts.empty()) return false;
+    if (!hasFunction("initSelect")) return false;
+    d_->selectTexts = texts;
+    lua_State *L = d_->L;
+    int top = lua_gettop(L);
+    lua_getglobal(L, "initSelect");
+    lua_pushinteger(L, (lua_Integer)texts.size());
+    if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+        d_->setErr("initSelect");
+        lua_settop(L, top);
+        return false;
+    }
+    lua_settop(L, top);
+    d_->scriptSelectActive = true;
+    // The script creates text layers keyed by getLocalSelectText(1..n) =
+    // SelTxt001... with the localized key scheme; they only carry the key as
+    // layer id, so fill in the actual choice strings here (the native engine
+    // supplies the ShowChoice texts).
+    for (size_t i = 0; i < texts.size(); ++i) {
+        std::string key;
+        lua_getglobal(L, "getLocalSelectText");
+        if (lua_isfunction(L, -1)) {
+            lua_pushinteger(L, (lua_Integer)(i + 1));
+            if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_isstring(L, -1))
+                key = lua_tostring(L, -1);
+            else
+                d_->setErr("getLocalSelectText");
+            lua_pop(L, 1);
+        } else {
+            lua_pop(L, 1);
+        }
+        if (key.empty()) continue;
+        LayerSet *s = d_->getSet("system");
+        Layer *l = s ? d_->findLayer(s, key.c_str()) : nullptr;
+        if (l && l->isText) {
+            l->text = texts[i];
+            if (l->fontSize <= 0) l->fontSize = 38;
+            l->textARGB = 0xFFFFFFFF;
+            l->textColor[0] = l->textColor[1] = l->textColor[2] = l->textColor[3] = 1.f;
+            l->textHasColor = true;
+            l->textScale = 1.f;
+            l->visible = true;
+        }
+    }
+    return true;
+}
+
+int LuaUI::selectItemAt(int x, int y) const
+{
+    if (!d_ || !d_->scriptSelectActive) return -1;
+    LayerSet *s = d_->getSet("system");
+    if (!s) return -1;
+    for (size_t i = 0; i < d_->selectTexts.size(); ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "SelWnd%03zu", i + 1);
+        Layer *l = d_->findLayer(s, key);
+        if (!l || !l->visible) continue;
+        float ox, oy, a, scx, scy;
+        bool vis = false;
+        d_->worldOrigin(s, l, ox, oy, vis, a, scx, scy);
+        if (!vis || a <= 0.2f) continue;
+        for (auto &sub : l->subs) {
+            if (!sub.visible || sub.sx <= 0.f || sub.sy <= 0.f) continue;
+            if (sub.w <= 1.f || sub.h <= 1.f) continue;
+            float sx = ox + sub.x * scx;
+            float sy = oy + sub.y * scy;
+            float sw = sub.w * sub.sx * scx;
+            float sh = sub.h * sub.sy * scy;
+            if (x >= sx && x < sx + sw && y >= sy && y < sy + sh) return (int)i;
+        }
+    }
+    return -1;
+}
+
+void LuaUI::clearSelectMenu()
+{
+    if (!d_ || !d_->L || !d_->scriptSelectActive) return;
+    d_->scriptSelectActive = false;
+    lua_State *L = d_->L;
+    int top = lua_gettop(L);
+    lua_getglobal(L, "g_MenuMsgWin");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "closeSelect");
+        if (lua_isfunction(L, -1)) {
+            lua_pushvalue(L, -2);
+            lua_pushinteger(L, 1);
+            if (lua_pcall(L, 2, 0, 0) != LUA_OK) d_->setErr("closeSelect");
+        }
+    }
+    lua_settop(L, top);
 }
 
 bool LuaUI::hasFunction(const char *name) const
