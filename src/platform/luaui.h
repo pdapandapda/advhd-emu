@@ -65,6 +65,11 @@ public:
     bool onMouseUp(int x, int y, int button);
     bool onMouseWheel(int delta);
     bool onKey(int keycode, bool down);
+    // Command-line text input (focusCommandLine / insertCommandLineLayer).
+    bool commandLineActive() const;
+    void commandLineInput(const std::string &utf8);
+    void commandLineBackspace();
+    void commandLineCommit();
 
     // Script entry points
     bool hasFunction(const char *name) const;

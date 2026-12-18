@@ -133,6 +133,8 @@ private:
     bool luaInitTried_ = false;
     bool luaMsgOpen_ = false;
     bool luaButtonsPending_ = false;
+    bool luaMsgOutEndSent_ = false;
+    bool cmdTextInputOn_ = false;
     uint64_t luaMsgSerial_ = 0;
     // read-message tracking for the script's skip rules (skip read only /
     // stop skip at unread messages) persisted in <dataDir>/readstate.txt
@@ -1837,10 +1839,21 @@ void Host::handleEvent(const SDL_Event &ev)
         }
         return;
     }
+    if (ev.type == SDL_TEXTINPUT) {
+        if (luaReady_ && luaUi_.commandLineActive()) {
+            luaUi_.commandLineInput(ev.text.text);
+            return;
+        }
+    }
     if (ev.type == SDL_KEYDOWN) {
         SDL_Keycode k = ev.key.keysym.sym;
         if (k == SDLK_F11 || (k == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT))) {
             toggleFullscreen();
+            return;
+        }
+        if (luaReady_ && luaUi_.commandLineActive()) {
+            if (k == SDLK_RETURN || k == SDLK_KP_ENTER) luaUi_.commandLineCommit();
+            else if (k == SDLK_BACKSPACE) luaUi_.commandLineBackspace();
             return;
         }
         if (luaReady_ && luaUi_.onKey((int)k, true)) return;
@@ -1945,15 +1958,14 @@ void Host::handleEvent(const SDL_Event &ev)
         // (SetStopSkip is the script's hook for the native engine). Defer the
         // stop until the button is released so clicking the script's own Skip
         // toggle still toggles skip off instead of being re-enabled; the press
-        // that cancels skip must not also advance the message.
+        // that cancels skip must not also advance the message.  Any button
+        // (including right-click gesture presses) stops skip.
         bool wasSkipping = luaReady_ && luaUi_.getGameState(12); // LUA_STATE_MSGSKIP
+        if (wasSkipping) pendingStopSkip_ = true;
         if (consumes) {
             // right-button press is tracked for swipe gestures (no Lua dispatch yet)
         } else {
-        if (wasSkipping) {
-            pendingStopSkip_ = true;
-            if (ev.button.button == SDL_BUTTON_LEFT) consumed = true;
-        }
+        if (wasSkipping && ev.button.button == SDL_BUTTON_LEFT) consumed = true;
         if (luaReady_) consumed = luaUi_.onMouseDown((int)lx, (int)ly, ev.button.button) || consumed;
         // Script-drawn choice window (SelWnd layers): pick the choice under
         // the cursor even though the script's own button event mapping uses
@@ -3540,6 +3552,7 @@ void Host::updateLuaMessageWindow()
         bool okOpen = luaUi_.callBool("openMessageWindow", true);
         luaMsgOpen_ = true;
         luaMsgSerial_ = (uint64_t)-1;
+        luaMsgOutEndSent_ = false;
         // Native engine rebuilds the message-window buttons (MakeWindowBut /
         // SetList / InitButton -> bt_init caches each button rect) through the
         // script's openMessageWindowWoEffect.  openMessageWindow() alone only
@@ -3562,6 +3575,7 @@ void Host::updateLuaMessageWindow()
     if (!vis || !luaMsgOpen_) return;
     if (game_.msgSerial() != luaMsgSerial_) {
         luaMsgSerial_ = game_.msgSerial();
+        luaMsgOutEndSent_ = false;
         forceReveal_ = false;
         totalChars_ = utf8Length(game_.msgText());
         luaMsgReveal_ = (size_t)-1;
@@ -3603,6 +3617,13 @@ void Host::updateLuaMessageWindow()
             luaMsgBody_ = part;
             luaUi_.setMessageText(luaMsgName_, luaMsgBody_);
         }
+    }
+    // Native engine notifies the script once the message has been fully drawn
+    // (onMessageOutEnd -> AutoModeTimer / config preview timers, etc.).
+    if (!luaMsgOutEndSent_ && rev >= totalChars_) {
+        luaMsgOutEndSent_ = true;
+        if (luaUi_.hasFunction("onMessageOutEnd"))
+            luaUi_.callString("onMessageOutEnd", "system");
     }
 }
 
@@ -4163,6 +4184,12 @@ int Host::run()
             if (rButtonTracking_ && rGestureEnabled_) {
                 double el = (nowSec() - rDownTime_) * 1000.0;
                 luaUi_.setGestureOverlay(rGestureDir_ >= 0 ? rGestureDir_ : 0, rGestureDir_ >= 0, (int)el);
+            }
+            bool cmdActive = luaUi_.commandLineActive();
+            if (cmdActive != cmdTextInputOn_) {
+                cmdTextInputOn_ = cmdActive;
+                if (cmdActive) SDL_StartTextInput();
+                else SDL_StopTextInput();
             }
             luaUi_.update(dt);
             updateLuaMessageWindow();

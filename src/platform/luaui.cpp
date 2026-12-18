@@ -202,6 +202,13 @@ struct LuaUIImpl {
     bool paused = false;
     bool menuExecute = false;
     int currentInput = 0; // CURRENT_INPUT_MOUSE
+    // Command-line text input (insertCommandLineLayer / focusCommandLine /
+    // getIMStatus; LegacyGame openCmdLine -> onIMEnd).
+    bool cmdLineActive = false;
+    std::string cmdLineSet, cmdLineKey, cmdLineText;
+    int cmdLineMax = 0;
+    bool cmdLinePassword = false;
+    std::vector<std::string> pendingMessageOutEnds;
 
     // layer sets (order = draw order)
     std::vector<std::unique_ptr<LayerSet>> sets;
@@ -1652,6 +1659,129 @@ static int ll_cancelSubLayerEffect(lua_State *L)
     int subId = optInt(L, 5, -1);
     SubLayer *sub = G->findSub(l, subId);
     if (sub) cancelEffects(sub->effects, name);
+    return 0;
+}
+static bool isUtf8Cont(unsigned char c) { return (c & 0xC0) == 0x80; }
+static int utf8CodepointCount(const std::string &s)
+{
+    int n = 0;
+    for (size_t i = 0; i < s.size(); ++i)
+        if (!isUtf8Cont((unsigned char)s[i])) ++n;
+    return n;
+}
+// messageLength(setName, text): number of drawable characters (the native
+// engine returns the rendered text length; used by the config auto-mode
+// preview timer together with getAutoWaitTime()).
+static int ll_messageLength(lua_State *L)
+{
+    std::string raw = optStr(L, 3, "");
+    // strip AdvHD markup tokens (%XSnn, %XE ...) just like the text renderer
+    std::string clean;
+    for (size_t i = 0; i < raw.size();) {
+        if (raw[i] == '%' && i + 1 < raw.size()) {
+            char c = raw[i + 1];
+            if (c == 'X' && i + 2 < raw.size()) {
+                char t = raw[i + 2];
+                if (t == 'S') {
+                    size_t j = i + 3;
+                    while (j < raw.size() && raw[j] >= '0' && raw[j] <= '9') ++j;
+                    i = j;
+                    continue;
+                } else if (t == 'E' || t == 'C' || t == 'L' || t == 'R' || t == 'G' || t == 'K') {
+                    i += 3;
+                    continue;
+                }
+            }
+            if (c == 'C' || c == 'L' || c == 'R') { i += 2; continue; }
+        }
+        clean.push_back(raw[i++]);
+    }
+    lua_pushinteger(L, utf8CodepointCount(clean));
+    return 1;
+}
+// insertCommandLineLayer(setName, key, fontName, x, y, mL,mT,mR,mB, lineMargin, flag, maxLen, password)
+static int ll_insertCommandLineLayer(lua_State *L)
+{
+    const char *setName = optStr(L, 2);
+    const char *key = optStr(L, 3);
+    LayerSet *s = G->ensureSet(setName);
+    Layer *l = G->addLayer(s, key);
+    l->type = LAYER_TEXT;
+    l->isText = true;
+    l->fontName = optStr(L, 4);
+    l->x = (float)optNum(L, 5, 0);
+    l->y = (float)optNum(L, 6, 0);
+    l->fontSize = 32;
+    l->textScale = 1.f;
+    l->textMargin = (float)optNum(L, 11, 0.f);
+    l->w = 0.f;
+    l->h = 0.f;
+    l->visible = true;
+    G->cmdLinePassword = optBool(L, 13, false);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+// focusCommandLine(setName, key, maxLength, showCaret)
+static int ll_focusCommandLine(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    G->cmdLineSet = optStr(L, 2);
+    G->cmdLineKey = optStr(L, 3);
+    G->cmdLineMax = optInt(L, 4, 0);
+    if (l) {
+        if (l->text.empty()) G->cmdLineText.clear();
+        else G->cmdLineText = l->text;
+    }
+    G->cmdLineActive = true;
+    return 0;
+}
+// getIMStatus(setName, key, ...) -> (imeEnabled, inputMode, caps, kana)
+static int ll_getIMStatus(lua_State *L)
+{
+    lua_pushboolean(L, 0);
+    lua_pushinteger(L, 0);
+    lua_pushboolean(L, 0);
+    lua_pushboolean(L, 0);
+    return 4;
+}
+// getCenterPos(setName, key, flag, dx, dy) -> (hasCenter, cx, cy)
+static int ll_getCenterPos(lua_State *L)
+{
+    LayerSet *s; Layer *l;
+    parseSetKey(L, 2, s, l);
+    if (l && l->type == LAYER_EMOTE && l->w > 0 && l->h > 0) {
+        lua_pushboolean(L, 1);
+        lua_pushnumber(L, l->w * 0.5f + (float)optNum(L, 6, 0));
+        lua_pushnumber(L, l->h * 0.5f + (float)optNum(L, 7, 0));
+        return 3;
+    }
+    lua_pushboolean(L, 0);
+    lua_pushnumber(L, 0);
+    lua_pushnumber(L, 0);
+    return 3;
+}
+// hitTestTextLayerTips(setName, key, x, y) -> tip index or -1
+static int ll_hitTestTextLayerTips(lua_State *L)
+{
+    // Tips are optional script content that isn't populated in the supported
+    // suites; native returns -1 when no tip glyph is under the cursor.
+    lua_pushinteger(L, -1);
+    return 1;
+}
+static int ll_isMosaic(lua_State *L)
+{
+    lua_pushboolean(L, 0);
+    return 1;
+}
+static int ll_setText(lua_State *L);
+static int ll_effectText(lua_State *L)
+{
+    // Same text setup as setText; native animates the reveal and invokes the
+    // script's onMessageOutEnd(setName) when the text is fully shown.
+    ll_setText(L);
+    const char *setName = optStr(L, 2);
+    if (setName && setName[0]) G->pendingMessageOutEnds.push_back(setName);
     return 0;
 }
 static int ll_setText(lua_State *L)
@@ -3652,7 +3782,29 @@ static int ds_size(lua_State *L)
     return 1;
 }
 static int ds_getPersonalIndex(lua_State *L) { lua_pushinteger(L, -1); return 1; }
-static int ds_GetProtect(lua_State *L) { lua_pushboolean(L, 0); return 1; }
+static int ds_GetProtect(lua_State *L)
+{
+    int idx = optInt(L, 2, 0);
+    std::string k = "ProtectData_" + std::to_string(idx);
+    auto it = G->registry.find(k);
+    bool on = it != G->registry.end() && it->second != 0;
+    lua_pushboolean(L, on);
+    return 1;
+}
+static int ds_ProtectData(lua_State *L)
+{
+    // ProtectData(slotIndex, comment, protect)
+    int idx = optInt(L, 2, 0);
+    bool on = optBool(L, 4, true);
+    std::string k = "ProtectData_" + std::to_string(idx);
+    int nv = on ? 1 : 0;
+    auto it = G->registry.find(k);
+    if (it == G->registry.end() || it->second != nv) {
+        G->registry[k] = nv;
+        G->registryDirty = true;
+    }
+    return 0;
+}
 static int ds_Toggle(lua_State *L)
 {
     dsEnsureTable(L, "__marks");
@@ -3759,7 +3911,13 @@ static const luaL_Reg kLayersMethods[] = {
     {"insertPreviewLayer", ll_insertPreviewLayer},
     {"insertLogPreviewLayer", ll_insertLogPreviewLayer},
     {"insertLogLayer", ll_insertLogLayer},
-    {"insertCommandLineLayer", ll_insertNullGeneric},
+    {"messageLength", ll_messageLength},
+    {"getIMStatus", ll_getIMStatus},
+    {"getCenterPos", ll_getCenterPos},
+    {"hitTestTextLayerTips", ll_hitTestTextLayerTips},
+    {"isMosaic", ll_isMosaic},
+    {"insertCommandLineLayer", ll_insertCommandLineLayer},
+    {"focusCommandLine", ll_focusCommandLine},
     {"setCameraLayer", ll_setCameraLayer},
     {"setClipLayer", ll_setClipLayer},
     {"getLogTextInfo", ll_getLogTextInfo},
@@ -3809,7 +3967,7 @@ static const luaL_Reg kLayersMethods[] = {
     {"setText", ll_setText},
     // effectText has the same parameter layout as setText; the typewriter
     // effect itself is driven by the script preview timer.
-    {"effectText", ll_setText},
+    {"effectText", ll_effectText},
     {"clearText", ll_clearText},
     {"updateTextColor", ll_updateTextColor},
     {"setAnimation", ll_setAnimation},
@@ -3879,6 +4037,7 @@ static const luaL_Reg kDataSortMethods[] = {
     {"size", ds_size},
     {"getPersonalIndex", ds_getPersonalIndex},
     {"GetProtect", ds_GetProtect},
+    {"ProtectData", ds_ProtectData},
     {"Toggle", ds_Toggle},
     {"DeleteData", ds_DeleteData},
     {"delete", ds_delete},
@@ -4483,6 +4642,18 @@ void LuaUI::update(double dt)
     d_->tickAnimations();
     d_->tickEffects(dt);
     d_->tickTransitions(dt);
+    if (!d_->pendingMessageOutEnds.empty()) {
+        std::vector<std::string> names;
+        names.swap(d_->pendingMessageOutEnds);
+        for (auto &nm : names) {
+            if (!hasFunction("onMessageOutEnd")) break;
+            lua_getglobal(d_->L, "onMessageOutEnd");
+            if (lua_isfunction(d_->L, -1)) {
+                lua_pushstring(d_->L, nm.c_str());
+                if (lua_pcall(d_->L, 1, 0, 0) != LUA_OK) d_->setErr("onMessageOutEnd");
+            } else lua_pop(d_->L, 1);
+        }
+    }
     // Per-frame script update: the native engine calls addFrame(setName, deltaMs)
     // for each active layer set (drives SaveJob refresh, auto-mode preview timer,
     // tip/log fades, sliders, etc.).
@@ -4693,6 +4864,56 @@ bool LuaUI::onMouseWheel(int delta)
         lua_pop(d_->L, 1);
     }
     return d_->paused;
+}
+
+bool LuaUI::commandLineActive() const
+{
+    return d_ && d_->cmdLineActive;
+}
+
+void LuaUI::commandLineInput(const std::string &utf8)
+{
+    if (!d_ || !d_->cmdLineActive || utf8.empty()) return;
+    int n = utf8CodepointCount(d_->cmdLineText);
+    if (d_->cmdLineMax > 0 && n >= d_->cmdLineMax) return;
+    d_->cmdLineText += utf8;
+    Layer *l = d_->findLayer(d_->cmdLineSet.c_str(), d_->cmdLineKey.c_str());
+    if (l) {
+        if (d_->cmdLinePassword) l->text.assign((size_t)utf8CodepointCount(d_->cmdLineText), '*');
+        else l->text = d_->cmdLineText;
+    }
+}
+
+void LuaUI::commandLineBackspace()
+{
+    if (!d_ || !d_->cmdLineActive || d_->cmdLineText.empty()) return;
+    // remove last UTF-8 codepoint
+    size_t i = d_->cmdLineText.size();
+    while (i > 0 && isUtf8Cont((unsigned char)d_->cmdLineText[i - 1])) --i;
+    if (i > 0) --i;
+    d_->cmdLineText.erase(i);
+    Layer *l = d_->findLayer(d_->cmdLineSet.c_str(), d_->cmdLineKey.c_str());
+    if (l) {
+        if (d_->cmdLinePassword) l->text.assign((size_t)utf8CodepointCount(d_->cmdLineText), '*');
+        else l->text = d_->cmdLineText;
+    }
+}
+
+void LuaUI::commandLineCommit()
+{
+    if (!d_ || !d_->cmdLineActive) return;
+    d_->cmdLineActive = false;
+    const std::string set = d_->cmdLineSet;
+    const std::string text = d_->cmdLineText;
+    if (d_->L && hasFunction("onIMEnd")) {
+        lua_getglobal(d_->L, "onIMEnd");
+        if (lua_isfunction(d_->L, -1)) {
+            lua_pushstring(d_->L, set.c_str());
+            lua_pushstring(d_->L, text.c_str());
+            lua_pushinteger(d_->L, 1);
+            if (lua_pcall(d_->L, 3, 0, 0) != LUA_OK) d_->setErr("onIMEnd");
+        } else lua_pop(d_->L, 1);
+    }
 }
 
 bool LuaUI::onKey(int keycode, bool down)
