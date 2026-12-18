@@ -1991,26 +1991,24 @@ void Host::handleEvent(const SDL_Event &ev)
         else windowToLogical(wx, wy, lx, ly);
         mouseX_ = lx;
         mouseY_ = ly;
+        bool wasGestureRelease = false;
         if (ev.button.button == SDL_BUTTON_RIGHT && rButtonTracking_ && rGestureEnabled_) {
             rButtonTracking_ = false;
             rGestureEnabled_ = false;
+            wasGestureRelease = true;
             luaUi_.setGestureOverlay(0, false, 0);
             if (rGestureDir_ >= 0) {
                 if (opts_.verbose) logf("ui", "fire gesture dir=%d", rGestureDir_);
                 bool ok = luaUi_.callOnGesture(rGestureDir_);
                 if (!ok && opts_.verbose) logf("lua", "onGesture error: %s", luaUi_.lastError().c_str());
             } else {
-                // no swipe: plain right click keeps its script behaviour.
-                // Only one script event is delivered: the script's system
-                // onRButtonUp already routes to onRButtonDownMessageWindow,
-                // and delivering both down and up toggles the message window
-                // twice (ending in the original state).
+                // no swipe: plain right click reaches the script's onRButtonUp
+                // (which routes to onRButtonDownMessageWindow) exactly once.
                 if (luaReady_) luaUi_.onMouseUp((int)lx, (int)ly, SDL_BUTTON_RIGHT);
             }
             rGestureDir_ = -1;
-            return;
         }
-        if (luaReady_) luaUi_.onMouseUp((int)lx, (int)ly, ev.button.button);
+        if (!wasGestureRelease && luaReady_) luaUi_.onMouseUp((int)lx, (int)ly, ev.button.button);
         if (pendingStopSkip_) {
             pendingStopSkip_ = false;
             if (luaReady_ && luaUi_.getGameState(12)) luaUi_.callVoid("SetStopSkip");
@@ -2031,6 +2029,15 @@ void Host::onPrimaryClick()
         return;
     }
     RunState st = game_.state();
+    // Native engine: while the script message window is hidden (user hide:
+    // LUA_STATE_MSGHIDE / right-click or Close button), a primary click calls
+    // hideMessageWindow(0) to bring the window back instead of advancing the
+    // script (see native SetMessageHidden helper calling the Lua global).
+    if (luaReady_ && luaUi_.getGameState(10) && st != RunState::TitleMenu) {
+        luaUi_.callInt("hideMessageWindow", 0);
+        luaUi_.setMessageHidden(false);
+        return;
+    }
     // Clicking (or pressing advance) while the script's auto mode is active
     // cancels auto mode, matching the native engine; the click that stops auto
     // must not also advance the message.

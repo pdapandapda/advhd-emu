@@ -4657,8 +4657,11 @@ bool LuaUI::onMouseDown(int x, int y, int button)
             }
         }
     }
+    // Native AdvHD has no onRButtonDown Lua callback: right clicks are
+    // delivered only on release through onRButtonUp (which the script routes
+    // to onRButtonDownMessageWindow -> g_MenuMsgWin:MenuRButtonDown where the
+    // hide toggling lives).  Dispatching both down and up toggled hide twice.
     const char *fn = button == SDL_BUTTON_LEFT ? "onLButtonDown"
-                     : button == SDL_BUTTON_RIGHT ? "onRButtonDown"
                      : button == SDL_BUTTON_MIDDLE ? "onMButtonDown" : nullptr;
     if (fn) dispatchButton(d_, fn, x, y);
     return hitAny || d_->paused;
@@ -5098,7 +5101,8 @@ void LuaUI::setMessageOpen(bool open)
 {
     if (!d_) return;
     d_->state[ST_MSGOPEN] = open;
-    if (!open) d_->state[ST_MSGHIDE] = true;
+    // LUA_STATE_MSGHIDE is the script/user hide state (right-click / Close
+    // button), not "no text on screen"; only the script toggles it.
 }
 
 void LuaUI::setMessageHidden(bool hidden)
