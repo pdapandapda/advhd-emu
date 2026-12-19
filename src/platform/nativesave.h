@@ -79,7 +79,9 @@ void migrateLegacySaves(const std::string &dataDir);
 
 // Parse a .dat file.  Accepts native UKMC saves, emulator saves with an AEMU
 // payload, real engine saves, and old advhd-emu text saves.
-bool parseSaveFile(const std::string &path, SaveFile &out);
+// needState=false skips reading the emulator state sidecar / embedded AEMU
+// payload (slot metadata queries only need the header text and cursor).
+bool parseSaveFile(const std::string &path, SaveFile &out, bool needState = true);
 
 // Build a UKMC snapshot block for the emulator's own state.
 std::string buildBlock(const std::string &stateText, const std::string &displayText,

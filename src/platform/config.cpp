@@ -1,4 +1,5 @@
 #include "config.h"
+#include <unordered_map>
 #include "nativesave.h"
 
 #include <cstdio>
@@ -197,13 +198,42 @@ bool UserConfig::save(const std::string &path) const
 // ---------------------------------------------------------------------------
 // save slot metadata
 // ---------------------------------------------------------------------------
+namespace {
+struct SlotMetaCacheEntry {
+    long long mtime = 0;
+    long long size = 0;
+    SaveSlotMeta meta;
+};
+std::unordered_map<std::string, SlotMetaCacheEntry> g_slotMetaCache;
+} // namespace
+
+void invalidateSlotMetaPath(const std::string &path)
+{
+    g_slotMetaCache.erase(path);
+}
+
 SaveSlotMeta readSlotMeta(const std::string &dataDir, int slot)
 {
     SaveSlotMeta m;
     m.slot = slot;
     std::string path = slotSavePath(dataDir, slot);
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+        g_slotMetaCache.erase(path);
+        m.exists = false;
+        return m;
+    }
+    auto it = g_slotMetaCache.find(path);
+    if (it != g_slotMetaCache.end() && it->second.mtime == (long long)st.st_mtime &&
+        it->second.size == (long long)st.st_size) {
+        SaveSlotMeta cached = it->second.meta;
+        cached.slot = slot;
+        cached.hasShot = fileExists(slotShotPath(dataDir, slot));
+        return cached;
+    }
     nativesave::SaveFile sf;
-    if (!nativesave::parseSaveFile(path, sf)) {
+    if (!nativesave::parseSaveFile(path, sf, false)) {
+        g_slotMetaCache.erase(path);
         m.exists = false;
         return m;
     }
@@ -212,6 +242,8 @@ SaveSlotMeta readSlotMeta(const std::string &dataDir, int slot)
     m.hasShot = fileExists(slotShotPath(dataDir, slot));
     m.script = sf.script;
     m.summary = sf.text;
+    m.speaker = sf.text;
+    g_slotMetaCache[path] = { (long long)st.st_mtime, (long long)st.st_size, m };
     return m;
 }
 

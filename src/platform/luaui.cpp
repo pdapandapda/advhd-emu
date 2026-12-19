@@ -3574,10 +3574,10 @@ static int saveModeToSlot(int mode, int idx)
 static bool saveSlotExists(int slot)
 {
     if (slot < 0) return false;
-    if (G->cb.onSaveQuery) {
-        std::string d, t; bool r = false;
-        if (G->cb.onSaveQuery(slot, d, t, r)) return true;
-    }
+    // Existence is a plain stat: the scripts poll IsData/GetEnabled for the
+    // quick/auto slots every frame, and parsing the save header (plus sidecar)
+    // just to answer "does the file exist" was doing thousands of file reads
+    // per second.
     return fileExists(slotSavePath(G->dataDir, slot));
 }
 static int cf_SavePath(lua_State *L)

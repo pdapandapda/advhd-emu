@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <dirent.h>
 
 namespace {
@@ -392,6 +393,7 @@ private:
     void notifyScreenChanged();
     int latestExistingSlot(int base, int count) const;
     bool capturingShot_ = false;
+    Uint32 lastCaptureMs_ = 0;
     bool luaPrevHopup_ = false;
     bool luaPrevHopupInit_ = false;
     bool pendingStopSkip_ = false;
@@ -2546,7 +2548,13 @@ void Host::refreshSlots()
 // low compression level.
 static constexpr int kSaveThumbMaxW = 480;
 
-static bool writePngSurface(SDL_Surface *surf, const std::string &path, int level)
+static void pngWriteMemory(png_structp png, png_bytep data, png_size_t len)
+{
+    std::string *out = (std::string *)png_get_io_ptr(png);
+    out->append((const char *)data, len);
+}
+
+static bool encodePngSurface(SDL_Surface *surf, std::string &out, int level)
 {
     if (!surf || surf->w <= 0 || surf->h <= 0) return false;
     SDL_Surface *s = surf;
@@ -2556,38 +2564,38 @@ static bool writePngSurface(SDL_Surface *surf, const std::string &path, int leve
         if (!conv) return false;
         s = conv;
     }
+    out.clear();
     bool ok = false;
     if (SDL_LockSurface(s) == 0) {
-        FILE *fp = fopen(path.c_str(), "wb");
-        if (fp) {
-            png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-            png_infop info = png ? png_create_info_struct(png) : nullptr;
-            if (png && info) {
-                if (setjmp(png_jmpbuf(png)) == 0) {
-                    png_init_io(png, fp);
-                    png_set_compression_level(png, level);
-                    png_set_IHDR(png, info, (png_uint_32)s->w, (png_uint_32)s->h, 8, PNG_COLOR_TYPE_RGBA,
-                                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-                    png_write_info(png, info);
-                    std::vector<png_bytep> rows((size_t)s->h);
-                    for (int y = 0; y < s->h; ++y)
-                        rows[(size_t)y] = (png_bytep)((const uint8_t *)s->pixels + (size_t)y * s->pitch);
-                    png_write_image(png, rows.data());
-                    png_write_end(png, nullptr);
-                    ok = true;
-                }
+        png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        png_infop info = png ? png_create_info_struct(png) : nullptr;
+        if (png && info) {
+            if (setjmp(png_jmpbuf(png)) == 0) {
+                png_set_write_fn(png, &out, pngWriteMemory, nullptr);
+                png_set_compression_level(png, level);
+                png_set_IHDR(png, info, (png_uint_32)s->w, (png_uint_32)s->h, 8, PNG_COLOR_TYPE_RGBA,
+                             PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+                png_write_info(png, info);
+                std::vector<png_bytep> rows((size_t)s->h);
+                for (int y = 0; y < s->h; ++y)
+                    rows[(size_t)y] = (png_bytep)((const uint8_t *)s->pixels + (size_t)y * s->pitch);
+                png_write_image(png, rows.data());
+                png_write_end(png, nullptr);
+                ok = true;
             }
-            if (png) png_destroy_write_struct(&png, info ? &info : nullptr);
-            fclose(fp);
-            if (!ok) remove(path.c_str());
         }
+        if (png) png_destroy_write_struct(&png, info ? &info : nullptr);
         SDL_UnlockSurface(s);
     }
     if (conv) SDL_FreeSurface(conv);
     return ok;
 }
 
-static bool saveShotPng(const std::vector<uint8_t> &pixels, int w, int h, const std::string &path)
+// Encode the captured frame once (downscaled to thumbnail size) and write it
+// to both the slot thumbnail and Resume.png.  Resume.png is identical to the
+// slot thumbnail; hard-linking avoids writing the same bytes twice.
+static bool saveShotPng(const std::vector<uint8_t> &pixels, int w, int h,
+                        const std::string &slotPath, const std::string &resumePath)
 {
     if (pixels.empty() || w <= 0 || h <= 0) return false;
     SDL_Surface *src = SDL_CreateRGBSurfaceWithFormatFrom((void *)pixels.data(), w, h, 32, w * 4,
@@ -2606,14 +2614,22 @@ static bool saveShotPng(const std::vector<uint8_t> &pixels, int w, int h, const 
             dst = scaled;
         }
     }
-    bool ok = writePngSurface(dst, path, 1);
+    std::string png;
+    bool ok = encodePngSurface(dst, png, 1);
     if (scaled) SDL_FreeSurface(scaled);
     SDL_FreeSurface(src);
-    return ok;
+    if (!ok) return false;
+    if (!writeWholeFile(slotPath, png)) return false;
+    if (!resumePath.empty()) {
+        remove(resumePath.c_str());
+        if (link(slotPath.c_str(), resumePath.c_str()) != 0) writeWholeFile(resumePath, png);
+    }
+    return true;
 }
 
 void Host::capturePendingShot()
 {
+    Uint32 capT0 = SDL_GetTicks();
     // render the pure game scene (without any system overlay)
     Overlay savedOverlay = overlay_;
     overlay_ = Overlay::None;
@@ -2622,21 +2638,46 @@ void Host::capturePendingShot()
     capturingShot_ = false;
     overlay_ = savedOverlay;
     int ow = 0, oh = 0;
-    SDL_GetRendererOutputSize(ren_, &ow, &oh);
-    if (ow <= 0 || oh <= 0) {
-        pendingShot_.clear();
-        pendingShotW_ = pendingShotH_ = 0;
-        return;
-    }
-    pendingShot_.resize((size_t)ow * oh * 4);
-    if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) != 0) {
-        logf("save", "capture screenshot failed: %s", SDL_GetError());
-        pendingShot_.clear();
-        pendingShotW_ = pendingShotH_ = 0;
-        return;
+    if (useFrameTarget_ && frameTex_) {
+        // The scene is rendered into the logical-size offscreen frame
+        // (1280x720) and only then scaled to the window.  Read that frame back
+        // instead of the window back buffer: fewer pixels to read and the
+        // back buffer content is undefined after present on GLES/EGL.
+        ow = logicalW_;
+        oh = logicalH_;
+        pendingShot_.resize((size_t)ow * oh * 4);
+        bool readOk = false;
+        if (SDL_SetRenderTarget(ren_, frameTex_) == 0) {
+            readOk = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) == 0;
+            SDL_SetRenderTarget(ren_, nullptr);
+        }
+        if (!readOk) {
+            logf("save", "capture screenshot failed: %s", SDL_GetError());
+            pendingShot_.clear();
+            pendingShotW_ = pendingShotH_ = 0;
+            lastCaptureMs_ = SDL_GetTicks() - capT0;
+            return;
+        }
+    } else {
+        SDL_GetRendererOutputSize(ren_, &ow, &oh);
+        if (ow <= 0 || oh <= 0) {
+            pendingShot_.clear();
+            pendingShotW_ = pendingShotH_ = 0;
+            lastCaptureMs_ = SDL_GetTicks() - capT0;
+            return;
+        }
+        pendingShot_.resize((size_t)ow * oh * 4);
+        if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) != 0) {
+            logf("save", "capture screenshot failed: %s", SDL_GetError());
+            pendingShot_.clear();
+            pendingShotW_ = pendingShotH_ = 0;
+            lastCaptureMs_ = SDL_GetTicks() - capT0;
+            return;
+        }
     }
     pendingShotW_ = ow;
     pendingShotH_ = oh;
+    lastCaptureMs_ = SDL_GetTicks() - capT0;
 }
 
 bool Host::doSaveSlot(int slot)
@@ -2665,9 +2706,9 @@ bool Host::doSaveSlot(int slot)
     }
     saveGlobalFlags();
     if (!pendingShot_.empty() && pendingShotW_ > 0 && pendingShotH_ > 0) {
-        if (!saveShotPng(pendingShot_, pendingShotW_, pendingShotH_, slotShotPath(dataDir_, slot)))
+        if (!saveShotPng(pendingShot_, pendingShotW_, pendingShotH_, slotShotPath(dataDir_, slot),
+                         resumeShotPath(dataDir_)))
             logf("save", "screenshot save failed");
-        saveShotPng(pendingShot_, pendingShotW_, pendingShotH_, resumeShotPath(dataDir_));
     }
     nativesave::writeSave(resumeSavePath(dataDir_), state, summary, game_.currentScript(), off,
                           nativesave::nowTick());
@@ -2692,8 +2733,8 @@ bool Host::doSaveSlot(int slot)
             if (SDL_Texture *t = loadTexFromFile(tp)) slotThumb_[tp] = t;
         }
     }
-    logf("save", "saved slot %d (%s) in %ums (shot %dx%d)", slot, game_.currentScript().c_str(),
-         (unsigned)(SDL_GetTicks() - saveT0), shotW, shotH);
+    logf("save", "saved slot %d (%s) in %ums (capture %ums, shot %dx%d)", slot, game_.currentScript().c_str(),
+         (unsigned)(SDL_GetTicks() - saveT0), (unsigned)lastCaptureMs_, shotW, shotH);
     return true;
 }
 

@@ -297,6 +297,7 @@ bool writeSave(const std::string &path, const std::string &stateText,
         remove(tmp.c_str());
         return false;
     }
+    invalidateSlotMetaPath(path);
     // Emulator VM state is stored next to the save (<file>.aemu) instead of
     // inside the native UKMC block.
     std::string sidecar = path + ".aemu";
@@ -310,7 +311,7 @@ bool writeSave(const std::string &path, const std::string &stateText,
     return true;
 }
 
-bool parseSaveFile(const std::string &path, SaveFile &out)
+bool parseSaveFile(const std::string &path, SaveFile &out, bool needState)
 {
     out = SaveFile();
     out.path = path;
@@ -329,7 +330,7 @@ bool parseSaveFile(const std::string &path, SaveFile &out)
         size_t scanFrom = G + 0x3c1;
         if (!out.script.empty()) scanFrom = G + 0x3c5 + out.script.size() * 2;
         // 1) sidecar VM state written by the emulator
-        {
+        if (needState) {
             std::string sidecar, sdata;
             if (readWholeFile(path + ".aemu", sdata) &&
                 sdata.compare(0, 15, "ADVHD-EMU-SAVE ") == 0) {
@@ -338,7 +339,7 @@ bool parseSaveFile(const std::string &path, SaveFile &out)
             }
         }
         // 2) legacy emulator saves that embedded state inside the block
-        if (!out.hasState) {
+        if (needState && !out.hasState) {
             size_t pos = std::string::npos;
             if (scanFrom + 8 <= data.size() && data.compare(scanFrom, 4, "AEMU") == 0) {
                 pos = scanFrom;
@@ -363,7 +364,7 @@ bool parseSaveFile(const std::string &path, SaveFile &out)
         // compressed saves only expose block 0 in the raw prefix).
         int blocks = 0;
         size_t p = 0;
-        while (p + 0x18 <= data.size()) {
+        while (needState && p + 0x18 <= data.size()) {
             size_t q = data.find("UKMC", p);
             if (q == std::string::npos) break;
             uint32_t t, l;

@@ -60,4 +60,6 @@ bool fileExists(const std::string &path);
 long long fileMTime(const std::string &path);
 
 SaveSlotMeta readSlotMeta(const std::string &dataDir, int slot);
+// Drop the cached metadata for a save file (called when a save is rewritten).
+void invalidateSlotMetaPath(const std::string &path);
 std::string formatSlotTime(long long mtime);
