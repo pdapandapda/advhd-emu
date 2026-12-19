@@ -53,6 +53,12 @@ class ResourceManager {
 public:
     bool init(const std::string &gameDir);
 
+    // Register a directory whose files override archive members (lowercase
+    // path / basename match, e.g. <gameDir>/patch/LegacyGame.lua or
+    // <dataDir>/patch/00_SCN002A.ws2).  Directories added later take
+    // precedence.  Recursively scans subdirectories; missing dirs are ignored.
+    void addPatchDir(const std::string &dir);
+
     // Find member and return pointer/size inside the mapped archive.
     bool locate(const std::string &name, ResKind kind,
                 const ArcArchive *&arcOut, const ArcEntry *&entOut) const;
@@ -82,6 +88,11 @@ private:
     std::vector<std::string> archiveNames_;               // lowercase base names in load order
     std::unordered_map<std::string, const ArcArchive *> byName_;
 
+    // patch overlay: normalized member name -> full path on disk
+    std::unordered_map<std::string, std::string> patchFiles_;
+    std::vector<std::string> patchDirs_;
+
     const ArcArchive *archive(const std::string &baseLower) const;
     void buildOrder(const std::string &lname, ResKind kind, std::vector<const ArcArchive *> &out) const;
+    bool readPatchFile(const std::string &name, std::vector<uint8_t> &out) const;
 };

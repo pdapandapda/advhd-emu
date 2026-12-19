@@ -105,6 +105,14 @@ GPU 加速，最后才回退软件渲染）。可用 `--renderer auto|opengles3|
 - **数据目录**：默认 `$XDG_DATA_HOME/advhd-emu/<游戏目录名>`（未设置时为 `~/.local/share/advhd-emu/<游戏目录名>`），
   可用 `--data-dir` 覆盖。目录下包含 `config.txt` 与 `saves/`（`slot_XX.sav` + `slot_XX.png`、`resume.sav` + `resume.png`）。
   存档是本模拟器自定义的纯文本格式，用于自身读写，不兼容原版 `CCST` 存档文件。
+- **补丁目录（`patch/` 松散文件覆盖）**：无需重新打包 `.arc`，把要替换的文件按归档成员名直接放进目录即可。
+  查找优先级从低到高：`<游戏目录>/patch/` → `<数据目录>/patch/` → `--patch <dir>`（后两者可用于用户侧覆盖，
+  不存在时自动忽略，行为与原版完全一致）。
+  - 既可替换脚本也可替换图片/音频/PNA 等任意资源；文件名大小写不敏感，支持平铺或子目录（按相对路径或 basename 匹配）。
+  - `.lua` 可直接放明文 Lua 5.3 源码（UTF-8）或字节码；`.ws2` 同时兼容原版 `.arc` 里的 ROR2 混淆格式和已解混淆格式
+    （加载时自动用 WS2 解码器探测，不必手工转码）。
+  - 启动日志会打印 `[arc] patch dir ...: N files`，命中时打印 `[arc] patch: <成员> -> <文件>`；
+    剧本加载日志的来源会显示 `(patch)`。详细规则见下方「补丁目录（patch overlay）」。
 
 ### 脚本界面（Lua UI）
 
@@ -152,6 +160,7 @@ GPU 加速，最后才回退软件渲染）。可用 `--renderer auto|opengles3|
 --title-action <n>      自动模式下标题界面动作：0=Start 1=Load 2=Continue 3=Config 4=Gallery 5=Quit
                         6=Gallery/CG 7=Gallery/Scene 8=Gallery/Music
 --data-dir <dir>        覆盖数据目录（设置文件与存档）
+--patch <dir>           追加最高优先级的补丁目录（覆盖 <游戏>/patch 与 <数据>/patch）
 --fullscreen            以全屏启动（等价于设置 fullscreen=1）
 --renderer <name>       渲染后端：auto | opengles3 | opengles2 | opengles | opengl | software
                         （默认 auto：按 opengles3 → opengles2 → opengles → opengl → software
@@ -185,6 +194,21 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/advhd-emu \
 ```
 
 ## 实现要点
+
+### 补丁目录（patch overlay，`core/arc.cpp`）
+
+- `ResourceManager` 在加载游戏归档的同时递归扫描补丁目录（默认自动检测 `<gameDir>/patch`；
+  `Host` 解析出数据目录后再注册 `<dataDir>/patch` 与 `--patch`），为每个文件建立
+  “小写相对路径 / 小写文件名 → 磁盘路径”索引；后注册的目录覆盖先注册的。
+- 所有资源读取入口统一先查补丁：`read()`、`readFromArchive()`、`readScript()`、`exists()`。
+  LuaUI 的 `res.read()`（Lua 脚本、`.inc`、图片、PNA 等）与 VM 的 `readScriptCached()`（WS2 剧本）
+  共用同一 `ResourceManager`，因此一个 `patch/` 目录可同时替换脚本、系统图与音频。
+- `readScript()` 命中补丁后先尝试把补丁文件当作已解混淆 WS2 直接 `decodeWs2` 校验；
+  校验失败则按 `.arc` 相同规则做 ROR2 反旋转 `(b >> 2) | (b << 6)` 后再校验；两者都失败会记录警告并
+  继续交给 VM（保留诊断信息）。`sourceArc` 置为 `"patch"`，`--dump-script` 与加载日志会显示来源。
+- `exists()`/`read()` 直接按成员名返回补丁字节，不检查 `ResKind` 分派前缀；因此补丁可以新增原本
+  归档中不存在的文件（例如额外的 Lua 脚本），也可以覆盖已有文件。补丁目录不存在时 `patchFiles_` 为空，
+  所有读取路径与未加补丁前完全一致。`listMembers()` 仍只列举归档成员（画廊/列表枚举不包含补丁新增文件）。
 
 ### ARC 归档与资源分派（`core/arc.cpp`）
 - 头 `u32 count, u32 indexSize`，条目 `u32 size, u32 relOffset, UTF-16LE 名称(00 00 结尾)`，

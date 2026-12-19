@@ -40,6 +40,7 @@ struct Options {
     std::string dumpScript;
     std::string shotsDir;
     std::string dataDir;
+    std::string patchDir; // extra loose-file patch overlay (highest priority)
     std::string overlay;
     std::string clicks;
     std::string rclicks;
@@ -700,6 +701,10 @@ bool Host::init()
 
     // user data dir + persistent settings
     dataDir_ = resolveDataDir(game_.resources().gameDir(), opts_.dataDir);
+    // Optional per-user patch overlay (<dataDir>/patch) on top of the game's
+    // own <gameDir>/patch; --patch overrides both.  Missing dirs are ignored.
+    game_.resources().addPatchDir(pathJoin(dataDir_, "patch"));
+    if (!opts_.patchDir.empty()) game_.resources().addPatchDir(opts_.patchDir);
     nativesave::ensureBaseFiles(dataDir_);
     nativesave::migrateLegacySaves(dataDir_);
     loadGlobalFlags();
@@ -4814,6 +4819,7 @@ void printUsage(const char *argv0)
            "  --title-action <n>     autoplay title action: 0=Start 1=Load 2=Continue 3=Config\n"
            "                         4=Gallery 6=Gallery/CG 7=Gallery/Scene 8=Gallery/Music 5=Quit\n"
            "  --data-dir <dir>       override data dir (settings + saves)\n"
+           "  --patch <dir>          extra patch folder (overrides <game>/patch and <data>/patch)\n"
            "  --overlay <name>       open a system overlay at start: config load save game-menu\n"
            "                         gallery-cg gallery-scene gallery-music cg-view\n"
            "  --overlay-delay <sec>  delay before --overlay triggers (default 0.6)\n"
@@ -4856,6 +4862,7 @@ int main(int argc, char **argv)
         else if (a == "--dump-script") o.dumpScript = next();
         else if (a == "--shots") o.shotsDir = next();
         else if (a == "--data-dir") o.dataDir = next();
+        else if (a == "--patch") o.patchDir = next();
         else if (a == "--overlay") o.overlay = next();
         else if (a == "--overlay-delay") o.overlayDelay = atof(next().c_str());
         else if (a == "--click") o.clicks = next();
@@ -4916,6 +4923,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!o.dumpScript.empty()) {
+        if (!o.patchDir.empty()) game.resources().addPatchDir(o.patchDir);
         return dumpScript(game.resources(), o.dumpScript);
     }
 

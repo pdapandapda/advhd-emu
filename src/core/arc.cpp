@@ -1,5 +1,10 @@
 #include "arc.h"
 #include "util.h"
+#include "ws2.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits.h>
 
 #include <cstring>
 #include <dirent.h>
@@ -129,6 +134,95 @@ bool ResourceManager::init(const std::string &gameDir)
         return false;
     }
     logf("arc", "loaded %zu archives from %s", archives_.size(), gameDir_.c_str());
+    // Optional loose-file overlay next to the game: every file under
+    // <gameDir>/patch/ overrides the archive member with the same name.
+    addPatchDir(gameDir_ + "/patch");
+    return true;
+}
+
+static bool patchDirExists(const std::string &dir)
+{
+    struct stat st;
+    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void scanPatchDir(const std::string &root, const std::string &rel,
+                         std::vector<std::pair<std::string, std::string>> &files, int depth)
+{
+    if (depth > 8) return;
+    std::string dir = rel.empty() ? root : root + "/" + rel;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> names;
+    while (struct dirent *de = readdir(d)) {
+        std::string n = de->d_name;
+        if (n == "." || n == "..") continue;
+        names.push_back(n);
+    }
+    closedir(d);
+    std::sort(names.begin(), names.end());
+    for (auto &n : names) {
+        std::string childRel = rel.empty() ? n : rel + "/" + n;
+        std::string full = dir + "/" + n;
+        struct stat st;
+        if (stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) scanPatchDir(root, childRel, files, depth + 1);
+        else if (S_ISREG(st.st_mode)) files.push_back({childRel, full});
+    }
+}
+
+void ResourceManager::addPatchDir(const std::string &dir)
+{
+    if (dir.empty() || !patchDirExists(dir)) return;
+    char resolved[PATH_MAX];
+    std::string canon = realpath(dir.c_str(), resolved) ? std::string(resolved) : dir;
+    while (canon.size() > 1 && canon.back() == '/') canon.pop_back();
+    if (std::find(patchDirs_.begin(), patchDirs_.end(), canon) != patchDirs_.end()) return;
+    patchDirs_.push_back(canon);
+
+    std::vector<std::pair<std::string, std::string>> files;
+    scanPatchDir(canon, std::string(), files, 0);
+    size_t added = 0;
+    for (auto &f : files) {
+        // Normalize backslashes and lowercase, like archive member names.
+        std::string rel = f.first;
+        for (auto &c : rel) { if (c == '\\') c = '/'; c = (char)tolower((unsigned char)c); }
+        while (!rel.empty() && rel[0] == '/') rel.erase(rel.begin());
+        patchFiles_[rel] = f.second;
+        size_t slash = rel.find_last_of('/');
+        std::string base = slash == std::string::npos ? rel : rel.substr(slash + 1);
+        if (!base.empty()) patchFiles_[base] = f.second; // allow flat names / nested folders
+        ++added;
+    }
+    logf("arc", "patch dir %s: %zu files%s", canon.c_str(), added,
+         patchDirs_.size() > 1 ? " (highest priority)" : "");
+}
+
+bool ResourceManager::readPatchFile(const std::string &name, std::vector<uint8_t> &out) const
+{
+    if (patchFiles_.empty() || name.empty()) return false;
+    std::string key = name;
+    for (auto &c : key) { if (c == '\\') c = '/'; c = (char)tolower((unsigned char)c); }
+    while (!key.empty() && key[0] == '/') key.erase(key.begin());
+    auto it = patchFiles_.find(key);
+    if (it == patchFiles_.end()) {
+        size_t slash = key.find_last_of('/');
+        if (slash != std::string::npos) {
+            it = patchFiles_.find(key.substr(slash + 1));
+            if (it == patchFiles_.end()) return false;
+        } else return false;
+    }
+    logf("arc", "patch: %s -> %s", key.c_str(), it->second.c_str());
+    FILE *f = fopen(it->second.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return false; }
+    out.resize((size_t)sz);
+    if (sz > 0 && fread(out.data(), 1, (size_t)sz, f) != (size_t)sz) out.clear();
+    fclose(f);
+    if (out.empty() && sz > 0) return false;
     return true;
 }
 
@@ -216,6 +310,9 @@ bool ResourceManager::locate(const std::string &name, ResKind kind,
 
 bool ResourceManager::read(const std::string &name, ResKind kind, std::vector<uint8_t> &out)
 {
+    // Patch overlay has highest priority (also for optional DLC overrides /
+    // plain Lua scripts dropped into the patch folder).
+    if (readPatchFile(name, out)) return true;
     const ArcArchive *a = nullptr;
     const ArcEntry *e = nullptr;
     if (locate(name, kind, a, e)) {
@@ -243,6 +340,7 @@ bool ResourceManager::read(const std::string &name, ResKind kind, std::vector<ui
 bool ResourceManager::readFromArchive(const std::string &arcName, const std::string &name, ResKind fallbackKind,
                                       std::vector<uint8_t> &out)
 {
+    if (readPatchFile(name, out)) return true;
     if (!arcName.empty() && !name.empty()) {
         std::string base = lowerAscii(arcName);
         size_t slash = base.find_last_of("\\/");
@@ -266,6 +364,32 @@ bool ResourceManager::readScript(const std::string &name, std::vector<uint8_t> &
     std::string n = name;
     if (!endsWithCI(n, ".ws2")) n += ".ws2";
     std::string lname = lowerAscii(n);
+    // Patch overlay: accept either the same ROR2-obfuscated form as archive
+    // members or an already de-obfuscated WS2 file.  Pick whichever decodes.
+    if (!patchFiles_.empty()) {
+        std::vector<uint8_t> raw;
+        if (readPatchFile(lname, raw) && !raw.empty()) {
+            auto valid = [](const std::vector<uint8_t> &b) -> bool {
+                if (b.empty()) return false;
+                Script sc;
+                std::string e;
+                return decodeWs2(b, sc, e, true) && e.empty();
+            };
+            if (valid(raw)) {
+                out = std::move(raw);
+            } else {
+                std::vector<uint8_t> un = raw;
+                for (auto &b : un) b = (uint8_t)((b >> 2) | (b << 6));
+                if (valid(un)) out = std::move(un);
+                else {
+                    logf("arc", "patch script %s failed to decode (tried raw and ROR2)", lname.c_str());
+                    out = std::move(un);
+                }
+            }
+            if (sourceArc) *sourceArc = "patch";
+            return true;
+        }
+    }
     const ArcArchive *a = nullptr;
     const ArcEntry *e = nullptr;
     if (!locate(lname, ResKind::Script, a, e)) return false;
@@ -279,6 +403,12 @@ bool ResourceManager::readScript(const std::string &name, std::vector<uint8_t> &
 
 bool ResourceManager::exists(const std::string &name, ResKind kind) const
 {
+    if (!patchFiles_.empty()) {
+        std::string key = lowerAscii(name);
+        if (patchFiles_.find(key) != patchFiles_.end()) return true;
+        size_t slash = key.find_last_of('/');
+        if (slash != std::string::npos && patchFiles_.find(key.substr(slash + 1)) != patchFiles_.end()) return true;
+    }
     const ArcArchive *a = nullptr;
     const ArcEntry *e = nullptr;
     return locate(name, kind, a, e);
