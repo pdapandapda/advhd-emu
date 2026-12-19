@@ -397,7 +397,6 @@ private:
     bool luaPrevHopup_ = false;
     bool luaPrevHopupInit_ = false;
     bool pendingStopSkip_ = false;
-    bool pendingDataUpdate_ = false;
     std::string registryPath() const { return pathJoin(dataDir_, "lua_registry.txt"); }
 
     // overlays / persistence
@@ -773,13 +772,13 @@ bool Host::init()
                 // script saves 1-based normal slot numbers (1..100)
                 if (arg >= 1 && arg <= kNormalSlotCount) {
                     capturePendingShot();
-                    if (doSaveSlot(arg - 1)) pendingDataUpdate_ = true;
+                    doSaveSlot(arg - 1);
                 }
                 break;
             case RQ_QUICKSAVEGAME: {
                 // quick save: use quick slot 1 (internal 100)
                 capturePendingShot();
-                if (doSaveSlot(kQuickSlotBase)) pendingDataUpdate_ = true;
+                doSaveSlot(kQuickSlotBase);
                 break;
             }
             case RQ_LOADGAME:
@@ -4419,15 +4418,15 @@ int Host::run()
                     }
                 }
             }
-            if (pendingDataUpdate_) {
-                // save finished: tell the script to rebuild the save/load page and
-                // clear g_SavedDataUpdateWeight (the overwrite-confirm path relies
-                // on this; its SaveJob was already consumed while the dialog was open)
-                pendingDataUpdate_ = false;
-                luaUi_.callVoid("onUpdateDataState");
-                if (!luaUi_.ok()) logf("lua", "onUpdateDataState error: %s", luaUi_.lastError().c_str());
-                luaUi_.syncConfigTabs();
-            }
+            // NOTE: after a save we must NOT call onUpdateDataState() ourselves.
+            // The save page script sets p.SaveJob=1 and g_SavedDataUpdateWeight=true
+            // before requesting the save; its next per-frame MenuAddFrame sees the
+            // flag, calls Request(UPDATEDATA) and only then rebuilds the slot cards
+            // (initThumbnail -> fresh date/summary text + thumbnail).  Calling
+            // onUpdateDataState here clears g_SavedDataUpdateWeight before the
+            // script sees it, so the page text/timestamp stayed stale after
+            // overwriting a slot while the texture cache still refreshed the PNG.
+            // RQ_UPDATEDATA (script -> native) remains handled above.
             luaUi_.flushRegistryFile(registryPath());
         }
         processAudio();
