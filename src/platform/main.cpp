@@ -865,6 +865,9 @@ bool Host::init()
         cb.onRequestTitleResume = [this]() {
             if (game_.state() == RunState::TitleMenu) pendingTitleResume_ = true;
         };
+        cb.onInterruptScript = [this](const std::string &name) {
+            if (!game_.runInterruptScript(name)) logf("vm", "interrupt script failed: %s", name.c_str());
+        };
         cb.onGetVariable = [this](int id) -> double { return game_.var(id); };
         cb.onSetVariable = [this](int id, double v) { game_.setVar(id, (float)v); };
         cb.onGetFlag = [this](int id) -> bool { return game_.getFlag(id); };
@@ -3493,7 +3496,33 @@ void Host::renderScene()
     SDL_RenderClear(ren_);
     for (const LayerState *L : game_.orderedLayers()) {
         if (!L->visible || L->image.empty()) continue;
-        Tex *tx = getSceneTex(L->image, L->frames);
+        // CharacterImage (0x39) selects the current outfit/body frame plus
+        // face frame(s).  CASTOFF's 0x5B instructions toggle which body frames
+        // are allowed for the current clothing mode (dressed / underwear /
+        // cast-off); if the selected body frame is disabled, swap it for the
+        // enabled one while keeping the selected face frame(s).
+        std::vector<uint16_t> frames = L->frames;
+        if (!L->frameEnabled.empty()) {
+            bool bodySelected = false, bodyOk = false;
+            for (uint16_t f : frames) {
+                auto fit = L->frameEnabled.find(f);
+                if (fit != L->frameEnabled.end()) {
+                    bodySelected = true;
+                    if (fit->second) bodyOk = true;
+                }
+            }
+            if (bodySelected && !bodyOk) {
+                frames.erase(std::remove_if(frames.begin(), frames.end(),
+                                            [&](uint16_t f) { return L->frameEnabled.count(f) != 0; }),
+                             frames.end());
+                uint16_t best = 0;
+                bool have = false;
+                for (auto &kv : L->frameEnabled)
+                    if (kv.second && (!have || kv.first < best)) { best = kv.first; have = true; }
+                if (have) frames.push_back(best);
+            }
+        }
+        Tex *tx = getSceneTex(L->image, frames);
         if (!tx || !tx->t) continue;
         int w = (int)lround(tx->w * L->sx);
         int h = (int)lround(tx->h * L->sy);

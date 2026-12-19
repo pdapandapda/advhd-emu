@@ -439,6 +439,45 @@ void Game::run()
     if (stack_.empty() && state_ == RunState::Running) state_ = RunState::Ended;
 }
 
+std::string Game::resolveToken(const std::string &s) const
+{
+    if (!s.empty() && s[0] == '@') {
+        auto it = tokens_.find(s);
+        if (it != tokens_.end()) return it->second;
+    }
+    return s;
+}
+
+bool Game::runInterruptScript(const std::string &name)
+{
+    std::shared_ptr<Script> sc;
+    if (!readScriptCached(name, sc) || !sc) return false;
+    if (stack_.size() >= 30) return false;
+    RunState savedState = state_;
+    size_t baseDepth = stack_.size();
+    stack_.push_back({sc, 0});
+    state_ = RunState::Running;
+    int guard = 0;
+    while (state_ == RunState::Running && stack_.size() > baseDepth) {
+        if (++guard > 2000000) {
+            logf("vm", "runaway interrupt loop in %s", name.c_str());
+            stack_.resize(baseDepth);
+            break;
+        }
+        Frame &fr = stack_.back();
+        if (fr.pc >= fr.script->code.size()) {
+            stack_.pop_back();
+            continue;
+        }
+        const Instr in = fr.script->code[fr.pc++];
+        ++instrCount_;
+        dispatch(in);
+    }
+    if (stack_.size() > baseDepth) stack_.resize(baseDepth);
+    state_ = savedState;
+    return true;
+}
+
 void Game::dispatch(const Instr &in)
 {
     switch (in.op) {
@@ -533,9 +572,35 @@ void Game::dispatch(const Instr &in)
         break;
     case 0x32:
     case 0x6B:
-    case 0x6E:
     case 0x6F:
         break;
+    case 0x6E: {   // token assignment: @STKEYNAME <- "st01"
+        tokens_[in.s1] = resolveToken(in.s2);
+        break;
+    }
+    case 0x75: {   // token copy/resolve: @STNAME <- @STKEYNAME
+        tokens_[in.s1] = resolveToken(in.s2);
+        break;
+    }
+    case 0x73: {   // flag[b0] = (layer s1 currently shows graphic s2)
+        std::string key = resolveToken(in.s1);
+        std::string want = upperAscii(in.s2);
+        bool match = false;
+        auto it = layerIndex_.find(key);
+        if (it == layerIndex_.end()) match = want.empty();
+        else match = (upperAscii(layers_[it->second].image) == want);
+        int fid = in.b[0] ? in.b[0] : 5;
+        flags_[(uint16_t)fid] = match ? 1 : 0;
+        break;
+    }
+    case 0x5B: {   // outfit/body frame enable flag (CASTOFF script)
+        std::string key = resolveToken(in.s1);
+        auto it = layerIndex_.find(key);
+        if (it != layerIndex_.end()) {
+            layers_[it->second].frameEnabled[(uint16_t)in.u1] = in.b[0] ? 1 : 0;
+        }
+        break;
+    }
 
     // ---- text -------------------------------------------------------------
     case 0x14: {   // DisplayMessage
@@ -602,6 +667,7 @@ void Game::dispatch(const Instr &in)
         L.rot = 0;
         L.alpha = 1;
         L.frames.clear();
+        L.frameEnabled.clear();
         for (int i = 0; i < 4; ++i) L.p[i] = 1.f;
         L.mask.clear();
         L.anims.clear();
@@ -939,9 +1005,6 @@ void Game::dispatch(const Instr &in)
     case 0x51:
     case 0x52:
     case 0x53:
-    case 0x5B:
-    case 0x73:
-    case 0x75:
     case 0x78:
     case 0x7A:
     case 0x7B:

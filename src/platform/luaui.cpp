@@ -203,6 +203,9 @@ struct LuaUIImpl {
     int gestureElapsedMs = 0;
     bool paused = false;
     bool menuExecute = false;
+    // SetLoadProc(name): registers a VM load-proc script (e.g. CastOffCall /
+    // LoadTipsCall) that RequestInterrupt(name) executes.)
+    std::unordered_map<std::string, int> loadProcs;
     int currentInput = 0; // CURRENT_INPUT_MOUSE
     // Command-line text input (insertCommandLineLayer / focusCommandLine /
     // getIMStatus; LegacyGame openCmdLine -> onIMEnd).
@@ -3424,7 +3427,31 @@ static int cf_Request(lua_State *L)
     if (G->cb.onRequest) G->cb.onRequest(code, arg);
     return 0;
 }
-static int cf_RequestInterrupt(lua_State *L) { return 0; }
+static int cf_RequestInterrupt(lua_State *L)
+{
+    const char *name = optStr(L, 1, "");
+    if (!G || !name || !name[0]) return 0;
+    auto it = G->loadProcs.find(name);
+    if (it == G->loadProcs.end()) {
+        if (G->logOn) G->log("RequestInterrupt(%s) (no load proc)", name);
+        return 0;
+    }
+    if (G->logOn) G->log("RequestInterrupt(%s)", name);
+    if (it->second != LUA_NOREF) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
+        if (lua_isfunction(L, -1)) {
+            if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+                const char *m = lua_tostring(L, -1);
+                G->log("RequestInterrupt(%s) error: %s", name, m ? m : "?");
+                lua_pop(L, 1);
+            }
+            return 0;
+        }
+        lua_pop(L, 1);
+    }
+    if (G->cb.onInterruptScript) G->cb.onInterruptScript(name);
+    return 0;
+}
 static int cf_RequestPreview(lua_State *L)
 {
     // RequestPreview(setName, key): ask the engine to refresh the preview
@@ -3467,7 +3494,36 @@ static int cf_SelectItem(lua_State *L)
     }
     return 0;
 }
-static int cf_SetLoadProc(lua_State *L) { return 0; }
+static int cf_SetLoadProc(lua_State *L)
+{
+    // Native signature: SetLoadProc(name, callback).  Be tolerant of the
+    // reverse order if a suite passes (callback, name).
+    std::string name;
+    int fnIdx = -1;
+    if (lua_isstring(L, 1) && lua_isfunction(L, 2)) {
+        name = lua_tostring(L, 1);
+        fnIdx = 2;
+    } else if (lua_isfunction(L, 1) && lua_isstring(L, 2)) {
+        fnIdx = 1;
+        name = lua_tostring(L, 2);
+    } else if (lua_isstring(L, 1)) {
+        // Native signature: SetLoadProc("CastOffCall") names the VM script
+        // to run when RequestInterrupt("CastOffCall") arrives.
+        name = lua_tostring(L, 1);
+    }
+    if (name.empty() || !G) return 0;
+    int ref = LUA_NOREF;
+    if (fnIdx >= 0) {
+        lua_pushvalue(L, fnIdx);
+        ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+    auto it = G->loadProcs.find(name);
+    if (it != G->loadProcs.end() && it->second != LUA_NOREF)
+        luaL_unref(L, LUA_REGISTRYINDEX, it->second);
+    G->loadProcs[name] = ref;
+    if (G->logOn) G->log("SetLoadProc(%s)", name.c_str());
+    return 0;
+}
 static int cf_SetSaveComment(lua_State *L)
 {
     const char *c = optStr(L, 1);
@@ -4716,6 +4772,9 @@ void LuaUI::shutdown()
 {
     if (!d_) return;
     if (d_->L) {
+        for (auto &kv : d_->loadProcs)
+            if (kv.second != LUA_NOREF) luaL_unref(d_->L, LUA_REGISTRYINDEX, kv.second);
+        d_->loadProcs.clear();
         lua_close(d_->L);
         d_->L = nullptr;
     }

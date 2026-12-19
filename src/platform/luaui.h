@@ -47,6 +47,8 @@ public:
         std::function<bool(int)> onGetFlag;
         std::function<void(int, bool)> onSetFlag;
         std::function<void()> onRequestTitleResume;
+        // RequestInterrupt(name): execute the VM script registered via SetLoadProc.
+        std::function<void(const std::string &)> onInterruptScript;
     };
 
     LuaUI();

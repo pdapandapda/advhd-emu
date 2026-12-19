@@ -1011,6 +1011,10 @@ std::string disasmInstr(const Instr &in)
     case 0x3F: s += "LayersList " + std::to_string(in.names.size()); break;
     case 0x40: s += "SetMask " + in.s1 + " " + in.s2; break;
     case 0x46: s += "MoveBackground " + in.s1 + " mode=" + std::to_string(in.mode) + " " + F(in.f1) + "," + F(in.f2) + "," + F(in.f3) + "," + F(in.f4); break;
+    case 0x5B: s += "Op5B [" + in.s1 + "] u1=" + std::to_string(in.u1) + " b0=" + std::to_string((int)in.b[0]); break;
+    case 0x6E: s += "Op6E [" + in.s1 + "] [" + in.s2 + "]"; break;
+    case 0x73: s += "Op73 [" + in.s1 + "] [" + in.s2 + "] b=" + std::to_string((int)in.b[0]) + "," + std::to_string((int)in.b[1]); break;
+    case 0x75: s += "Op75 [" + in.s1 + "] [" + in.s2 + "]"; break;
     case 0x64: s += "Unk64 " + std::to_string((int)in.b[0]); break;
     case 0x65: s += "C65 t=" + F(in.f1) + " m=" + std::to_string((int)in.b[3]); break;
     case 0x66: s += "ShowGraphic " + in.s1; break;

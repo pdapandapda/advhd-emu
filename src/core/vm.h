@@ -53,7 +53,8 @@ struct LayerState {
     std::string name;
     std::string image;   // resource name as written in the script (upper case)
     std::string mask;
-    std::vector<uint16_t> frames; // 0x39 CharacterImage: visible PNA record ids
+    std::vector<uint16_t> frames; // 0x39 CharacterImage: selected PNA record indices
+    std::unordered_map<uint16_t, uint8_t> frameEnabled; // 0x5B outfit/body frame enable flags
     bool visible = false;
     float x = 0, y = 0, z = 0;   // offset from screen centre (pixels)
     float sx = 1, sy = 1;        // scale
@@ -85,6 +86,10 @@ public:
     void advance();                   // click / space during message or wait
     void finishMovie();               // host -> VM: PlayMovie finished / skipped
     void choose(int index);
+    // RequestInterrupt(name): run the VM script registered by SetLoadProc
+    // (e.g. CastOffCall.ws2) as a one-shot subroutine without losing the
+    // currently waiting script state (Ryu toolbar clothing switch).
+    bool runInterruptScript(const std::string &name);
     void titleAction(int action);     // 0 Start, 1 Load, 2 Continue, 4 Gallery, 5 Quit
     void setVar(int id, float v);
     void setFlag(int id, int v) { flags_[(uint16_t)id] = v ? 1 : 0; }
@@ -165,6 +170,7 @@ private:
 
     // helpers
     LayerState &layer(const std::string &name);
+    std::string resolveToken(const std::string &s) const;
     bool isLayerInOrder(const std::string &name) const;
     void updateLayerAnims();
 
@@ -182,6 +188,7 @@ private:
     uint8_t globalFlags_[kGlobalFlagBytes] = {};
     bool hasGlobalFlags_ = false;
     std::unordered_map<int, float> vars_;
+    std::unordered_map<std::string, std::string> tokens_; // @STKEYNAME/@STNAME script tokens
 
     RunState state_ = RunState::Idle;
     double clock_ = 0;
