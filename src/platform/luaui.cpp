@@ -1699,10 +1699,19 @@ static void addEffect(std::vector<Effect> &list, lua_State *L, int base)
     e.dur = optNum(L, base + 7, 0) / 1000.0;   // script durations are milliseconds
     e.delay = optNum(L, base + 8, 0) / 1000.0;
     e.extra = optInt(L, base + 9, 0);
-    // replace same-name *same-type* effect (a named effect such as "SelDisp"
-    // can carry independent POS + COLOR tracks that run together)
+    // Same-name *same-type* effects can be either:
+    //  - a redefinition of a previously used effect (consumed/started/active or
+    //    identical parameters) -> replace it, or
+    //  - a follow-up keyframe of a multi-stage animation defined back-to-back
+    //    before startEffect (e.g. DialogDisp: +0.15 scale for 200ms then
+    //    -0.15 for 50ms) -> keep as a queued stage so it plays after the
+    //    previous stage instead of being overwritten.
     for (auto &old : list) {
-        if (old.name == e.name && old.type == e.type) { old = e; return; }
+        if (old.name == e.name && old.type == e.type) {
+            bool same = old.mode == e.mode && old.dur == e.dur && old.delay == e.delay &&
+                        old.d[0] == e.d[0] && old.d[1] == e.d[1] && old.d[2] == e.d[2] && old.d[3] == e.d[3];
+            if (same || old.started || old.active) { old = e; return; }
+        }
     }
     list.push_back(e);
 }
@@ -1729,7 +1738,11 @@ static void addSubLayerEffect(std::vector<Effect> &list, lua_State *L)
     e.delay = optNum(L, 13, 0) / 1000.0;
     e.extra = optInt(L, 14, 0);
     for (auto &old : list) {
-        if (old.name == e.name && old.type == e.type) { old = e; return; }
+        if (old.name == e.name && old.type == e.type) {
+            bool same = old.mode == e.mode && old.dur == e.dur && old.delay == e.delay &&
+                        old.d[0] == e.d[0] && old.d[1] == e.d[1] && old.d[2] == e.d[2] && old.d[3] == e.d[3];
+            if (same || old.started || old.active) { old = e; return; }
+        }
     }
     list.push_back(e);
 }
@@ -1748,6 +1761,15 @@ static void startEffects(std::vector<Effect> &list, const char *name)
     for (auto &e : list) {
         if (name && name[0] && e.name != name) continue;
         if (e.active || e.consumed) continue;
+        // Multi-stage tracks of the same name+type play in definition order:
+        // only start the first pending stage, later ones are chained when it
+        // finishes (see tickEffects).
+        bool earlierPending = false;
+        for (auto &p : list) {
+            if (&p == &e) break;
+            if (p.name == e.name && p.type == e.type && !p.consumed) { earlierPending = true; break; }
+        }
+        if (earlierPending) continue;
         e.active = true;
         e.started = true;
         e.haveBase = false;
@@ -2966,6 +2988,7 @@ void LuaUIImpl::tickEffects(double dt)
                 e.active = false;
                 e.haveBase = false;
                 e.consumed = true;
+                startEffects(list, e.name.c_str());
             }
         }
     };
@@ -2981,7 +3004,7 @@ void LuaUIImpl::tickEffects(double dt)
                     float t = 0.f; bool done = effectProgress(e, now, t);
                     l->x = e.base[0] + e.d[0] * t;
                     l->y = e.base[1] + e.d[1] * t;
-                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(l->effects, e.name.c_str()); }
                 } else if (e.type == EFFECT_COLOR) {
                     float v[4] = {l->color.r, l->color.g, l->color.b, l->color.a};
                     if (!e.haveBase) { for (int i = 0; i < 4; ++i) e.base[i] = v[i]; e.haveBase = true; }
@@ -2990,13 +3013,13 @@ void LuaUIImpl::tickEffects(double dt)
                     l->color.g = std::max(0.f, std::min(1.f, e.base[1] + e.d[1] * t));
                     l->color.b = std::max(0.f, std::min(1.f, e.base[2] + e.d[2] * t));
                     l->color.a = std::max(0.f, std::min(1.f, e.base[3] + e.d[3] * t));
-                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(l->effects, e.name.c_str()); }
                 } else if (e.type == EFFECT_SCALE) {
                     if (!e.haveBase) { e.base[0] = l->sx; e.base[1] = l->sy; e.haveBase = true; }
                     float t = 0.f; bool done = effectProgress(e, now, t);
                     l->sx = e.base[0] + e.d[0] * t;
                     l->sy = e.base[1] + e.d[1] * t;
-                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(l->effects, e.name.c_str()); }
                 }
             }
             for (auto &sub : l->subs) {
@@ -3007,7 +3030,7 @@ void LuaUIImpl::tickEffects(double dt)
                         float t = 0.f; bool done = effectProgress(e, now, t);
                         sub.x = e.base[0] + e.d[0] * t;
                         sub.y = e.base[1] + e.d[1] * t;
-                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(sub.effects, e.name.c_str()); }
                     } else if (e.type == EFFECT_COLOR) {
                         if (!e.haveBase) { e.base[0] = sub.color.r; e.base[1] = sub.color.g; e.base[2] = sub.color.b; e.base[3] = sub.color.a; e.haveBase = true; }
                         float t = 0.f; bool done = effectProgress(e, now, t);
@@ -3015,18 +3038,18 @@ void LuaUIImpl::tickEffects(double dt)
                         sub.color.g = std::max(0.f, std::min(1.f, e.base[1] + e.d[1] * t));
                         sub.color.b = std::max(0.f, std::min(1.f, e.base[2] + e.d[2] * t));
                         sub.color.a = std::max(0.f, std::min(1.f, e.base[3] + e.d[3] * t));
-                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(sub.effects, e.name.c_str()); }
                     } else if (e.type == EFFECT_SCALE) {
                         if (!e.haveBase) { e.base[0] = sub.sx; e.base[1] = sub.sy; e.haveBase = true; }
                         float t = 0.f; bool done = effectProgress(e, now, t);
                         sub.sx = e.base[0] + e.d[0] * t;
                         sub.sy = e.base[1] + e.d[1] * t;
-                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(sub.effects, e.name.c_str()); }
                     } else if (e.type == EFFECT_ROTATE) {
                         if (!e.haveBase) { e.base[0] = sub.rot; e.haveBase = true; }
                         float t = 0.f; bool done = effectProgress(e, now, t);
                         sub.rot = e.base[0] + e.d[0] * t;
-                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; startEffects(sub.effects, e.name.c_str()); }
                     }
                 }
             }
