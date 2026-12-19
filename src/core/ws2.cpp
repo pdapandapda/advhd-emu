@@ -960,6 +960,47 @@ bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, b
     return !out.code.empty();
 }
 
+bool applyLngOverlay(const std::vector<uint8_t> &raw, Script &out, std::string &err)
+{
+    err.clear();
+    if (raw.size() < 4) { err = "lng: truncated header"; return false; }
+    uint32_t count = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+    if (count > 100000 || 4ull + 2ull * count > raw.size()) { err = "lng: bad count"; return false; }
+    size_t p = 4 + (size_t)count * 2;
+    std::vector<std::string> texts;
+    texts.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t sz = (uint32_t)raw[4 + i * 2] | ((uint32_t)raw[5 + i * 2] << 8);
+        if (p + sz > raw.size()) { err = "lng: truncated chunk " + std::to_string(i); return false; }
+        std::string u;
+        for (uint32_t j = 0; j + 1 < sz; j += 2) {
+            uint8_t b0 = raw[p + j] ^ 0x2A, b1 = raw[p + j + 1] ^ 0x2A;
+            uint32_t ch = (uint32_t)b0 | ((uint32_t)b1 << 8);
+            if (ch == 0) break;
+            appendUtf8(u, ch);
+        }
+        texts.push_back(std::move(u));
+        p += sz;
+    }
+    size_t idx = 0, used = 0;
+    for (auto &in : out.code) {
+        if (in.op == 0x14) {
+            if (idx < texts.size()) in.s1 = texts[idx];
+            ++idx; ++used;
+        } else if (in.op == 0x0F) {
+            for (auto &c : in.choices) {
+                if (idx < texts.size()) c.text = texts[idx];
+                ++idx; ++used;
+            }
+        }
+    }
+    if (idx != texts.size()) {
+        err = "lng: " + std::to_string(texts.size()) + " chunks for " + std::to_string(idx) + " text slots";
+        return false;
+    }
+    return used > 0 || texts.empty();
+}
+
 std::string disasmInstr(const Instr &in)
 {
     char buf[64];

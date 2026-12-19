@@ -87,6 +87,11 @@ public:
     bool hasCharSub() const { return !charSub_.empty(); }
     std::string applyCharSub(const std::string &utf8) const;
 
+    // Optional NameTable.txt (UTF-16LE "source\ttarget" lines) loaded from a
+    // patch dir.  Replaces script display-name tokens such as %LFMakise with
+    // their localized form.
+    std::string applyNameTable(const std::string &utf8) const;
+
     const std::string &gameDir() const { return gameDir_; }
     const std::vector<std::string> &archiveNames() const { return archiveNames_; }
 
@@ -100,6 +105,7 @@ private:
     std::unordered_map<std::string, std::string> patchFiles_;
     std::vector<std::string> patchDirs_;
     std::unordered_map<uint32_t, uint32_t> charSub_;
+    std::vector<std::pair<std::string, std::string>> nameTable_; // sorted longest key first
 
     const ArcArchive *archive(const std::string &baseLower) const;
     void buildOrder(const std::string &lname, ResKind kind, std::vector<const ArcArchive *> &out) const;

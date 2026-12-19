@@ -209,6 +209,13 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/advhd-emu \
 - `exists()`/`read()` 直接按成员名返回补丁字节，不检查 `ResKind` 分派前缀；因此补丁可以新增原本
   归档中不存在的文件（例如额外的 Lua 脚本），也可以覆盖已有文件。补丁目录不存在时 `patchFiles_` 为空，
   所有读取路径与未加补丁前完全一致。`listMembers()` 仍只列举归档成员（画廊/列表枚举不包含补丁新增文件）。
+- **语言覆盖 `.lng` 与 `NameTable.txt`**：部分作品的官方多语言补丁（如 Great Deceiver 的 zh-TW 包）
+  不改写原 `.ws2`，而是在 `RIO1.arc` 中放同名 `.lng` 文本表、在 `Rio.arc` 中放 `NameTable.txt`。
+  模拟器在解码剧本后若找到 `<剧本>.lng`（补丁优先、归档兜底），会解析
+  `<u32 count><u16 size[count]>` + 每段按字节 XOR `0x2A` 的 UTF-16LE 文本，按代码顺序依次替换
+  所有 `DisplayMessage` 与 `ShowChoice` 选项文本；`NameTable.txt`（UTF-16LE，`源<TAB>目标` 行）
+  用于替换 `SetDisplayName` 中的 `%LF...` 人名记号。日志会打印 `applied language overlay <name>.lng`
+  与 `name table: N entries`。
 - **字形替换表 `patch/charsub.txt`**：部分基于 CP932 引擎的汉化补丁无法直接把简体字写进脚本/UI 文本，
   而是把简体字替换成 CP932 可编码的罕见汉字（如 龜/鶺/凜/狢），再由运行时的字符替换把字形映射回简体
   （Aphrodisiac 的 AdvHD_chs.exe 即如此）。在补丁目录放 `charsub.txt` 即可复现该行为：UTF-8 文本，

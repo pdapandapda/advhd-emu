@@ -230,6 +230,61 @@ void ResourceManager::addPatchDir(const std::string &dir)
             }
         }
     }
+
+    // Optional NameTable.txt (localized display names).
+    std::vector<uint8_t> ntRaw;
+    if (readPatchFile("nametable.txt", ntRaw) && !ntRaw.empty()) {
+        std::string txt;
+        size_t zeros = 0;
+        for (uint8_t b : ntRaw) if (b == 0) ++zeros;
+        if (zeros * 4 >= ntRaw.size()) txt = utf16leToUtf8(ntRaw.data(), ntRaw.size());
+        else txt.assign((const char *)ntRaw.data(), ntRaw.size());
+        if (txt.size() >= 3 && (uint8_t)txt[0] == 0xEF && (uint8_t)txt[1] == 0xBB && (uint8_t)txt[2] == 0xBF)
+            txt.erase(0, 3);
+        std::vector<std::pair<std::string, std::string>> entries;
+        size_t pos = 0;
+        while (pos <= txt.size()) {
+            size_t nl = txt.find('\n', pos);
+            std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty() && line[0] != '#') {
+                size_t tab = line.find('\t');
+                if (tab != std::string::npos) {
+                    auto trim = [](std::string x) {
+                        size_t a = 0, b = x.size();
+                        while (a < b && (x[a] == ' ' || x[a] == '\t')) ++a;
+                        while (b > a && (x[b - 1] == ' ' || x[b - 1] == '\t')) --b;
+                        return x.substr(a, b - a);
+                    };
+                    std::string lhs = trim(line.substr(0, tab)), rhs = trim(line.substr(tab + 1));
+                    if (!lhs.empty() && !rhs.empty()) entries.push_back({lhs, rhs});
+                }
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto &a, const auto &b) { return a.first.size() > b.first.size(); });
+        if (!entries.empty()) {
+            nameTable_ = std::move(entries);
+            logf("arc", "name table: %zu entries from %s/NameTable.txt", nameTable_.size(), canon.c_str());
+        }
+    }
+}
+
+std::string ResourceManager::applyNameTable(const std::string &utf8) const
+{
+    if (nameTable_.empty() || utf8.empty()) return utf8;
+    std::string out = utf8;
+    for (auto &kv : nameTable_) {
+        if (kv.first.empty()) continue;
+        size_t pos = 0;
+        while ((pos = out.find(kv.first, pos)) != std::string::npos) {
+            out.replace(pos, kv.first.size(), kv.second);
+            pos += kv.second.size();
+        }
+    }
+    return out;
 }
 
 std::string ResourceManager::applyCharSub(const std::string &utf8) const

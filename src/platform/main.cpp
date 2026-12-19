@@ -4799,6 +4799,14 @@ int dumpScript(ResourceManager &res, const std::string &name)
         return 1;
     }
     if (!err.empty()) fprintf(stderr, "warning: %s\n", err.c_str());
+    {
+        std::vector<uint8_t> lng;
+        if (res.read(stripExtension(name) + ".lng", ResKind::Script, lng) && !lng.empty()) {
+            std::string lerr;
+            if (applyLngOverlay(lng, sc, lerr)) arcName += " + lng";
+            else fprintf(stderr, "lng overlay rejected: %s\n", lerr.c_str());
+        }
+    }
     printf("; %s (%zu instructions, from %s)\n", name.c_str(), sc.code.size(), arcName.c_str());
     for (auto &in : sc.code) printf("%s\n", disasmInstr(in).c_str());
     return 0;

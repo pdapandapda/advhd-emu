@@ -150,6 +150,15 @@ bool Game::readScriptCached(const std::string &rawName, std::shared_ptr<Script> 
             sc.reset();
         } else {
             if (!err.empty()) logf("vm", "decode warning: %s: %s", key.c_str(), err.c_str());
+            std::vector<uint8_t> lng;
+            if (res_.read(key + ".lng", ResKind::Script, lng) && !lng.empty()) {
+                std::string lerr;
+                if (applyLngOverlay(lng, *sc, lerr)) {
+                    logf("vm", "applied language overlay %s.lng", key.c_str());
+                } else {
+                    logf("vm", "language overlay %s.lng rejected: %s", key.c_str(), lerr.c_str());
+                }
+            }
             logf("vm", "loaded %s (%zu instr, %s)", key.c_str(), sc->code.size(), srcArc.c_str());
         }
     } else {
@@ -625,7 +634,7 @@ void Game::dispatch(const Instr &in)
         return;
     }
     case 0x15:     // SetDisplayName
-        curName_ = in.s1;
+        curName_ = res_.applyNameTable(in.s1);
         break;
     case 0x16:     // block start / close text layer
         if (in.b[0] == 0) textVisible_ = false;

@@ -50,5 +50,10 @@ struct Script {
 // raw: de-obfuscated script bytes.  Leading zero bytes are skipped.
 bool decodeWs2(const std::vector<uint8_t> &raw, Script &out, std::string &err, bool utf16 = true);
 
+// Apply an AdvHD language overlay (.lng): <u32 count><u16 sizes[count]>
+// followed by count XOR-0x2A UTF-16LE strings.  The strings replace, in code
+// order, every DisplayMessage text and every ShowChoice option text.
+bool applyLngOverlay(const std::vector<uint8_t> &raw, Script &out, std::string &err);
+
 // human readable one-instruction text (for --dump-script)
 std::string disasmInstr(const Instr &in);
