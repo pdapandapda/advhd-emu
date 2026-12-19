@@ -192,6 +192,7 @@ struct LuaUIImpl {
     ResourceManager *res = nullptr;
     SDL_Renderer *ren = nullptr;
     std::string gameDir, dataDir, fontPath;
+    float renderScale = 1.f;
     LuaUI::Callbacks cb;
     bool ok = true;
     bool logOn = false;
@@ -2327,7 +2328,8 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
 {
     std::string clean = cleanTextForRender(raw);
     if (clean.empty()) return nullptr;
-    TTF_Font *f = getFont(px);
+    int pxR = std::max(6, (int)std::lround(px * renderScale));
+    TTF_Font *f = getFont(pxR);
     if (!f) return nullptr;
     SDL_Color col;
     col.r = (rgba >> 24) & 0xFF;
@@ -2336,7 +2338,8 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
     col.a = rgba & 0xFF;
     if (col.a == 0) col.a = 255;
     if (wrapW < 32) wrapW = 1800;
-    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+    int wrapR = std::max(32, (int)std::lround(wrapW * renderScale));
+    SDL_Surface *surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapR);
     if (!surf) return nullptr;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
     SDL_FreeSurface(surf);
@@ -2410,9 +2413,12 @@ SDL_Texture *LuaUIImpl::renderTextTextureOutlined(const std::string &raw, int px
 {
     std::string clean = cleanTextForRender(raw);
     if (clean.empty()) return nullptr;
-    TTF_Font *f = getFont(px);
+    int pxR = std::max(6, (int)std::lround(px * renderScale));
+    TTF_Font *f = getFont(pxR);
     if (!f) return nullptr;
-    SDL_Surface *surf = renderOutlineSurface(f, clean, wrapW, rgba, outline);
+    int wrapR = std::max(32, (int)std::lround((wrapW < 32 ? 1800 : wrapW) * renderScale));
+    int outR = std::max(1, (int)std::lround(outline * renderScale));
+    SDL_Surface *surf = renderOutlineSurface(f, clean, wrapR, rgba, outR);
     if (!surf) return nullptr;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
     SDL_FreeSurface(surf);
@@ -2491,7 +2497,8 @@ SDL_Texture *LuaUIImpl::renderTextTextureBlurred(const std::string &raw, int px,
 {
     std::string clean = cleanTextForRender(raw);
     if (clean.empty()) return nullptr;
-    TTF_Font *f = getFont(px);
+    int pxR = std::max(6, (int)std::lround(px * renderScale));
+    TTF_Font *f = getFont(pxR);
     if (!f) return nullptr;
     SDL_Color col;
     col.r = (rgba >> 24) & 0xFF;
@@ -2500,18 +2507,20 @@ SDL_Texture *LuaUIImpl::renderTextTextureBlurred(const std::string &raw, int px,
     col.a = rgba & 0xFF;
     if (col.a == 0) col.a = 255;
     if (wrapW < 32) wrapW = 1800;
+    int wrapR = std::max(32, (int)std::lround(wrapW * renderScale));
     SDL_Surface *surf = nullptr;
     if (outline > 0) {
-        surf = renderOutlineSurface(f, clean, wrapW, rgba, outline);
+        int outR2 = std::max(1, (int)std::lround(outline * renderScale));
+        surf = renderOutlineSurface(f, clean, wrapR, rgba, outR2);
     } else {
-        surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapW);
+        surf = TTF_RenderUTF8_Blended_Wrapped(f, clean.c_str(), col, wrapR);
     }
     if (!surf) return nullptr;
     if (blur > 0) {
         SDL_Surface *conv = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_RGBA32, 0);
         SDL_FreeSurface(surf);
         surf = conv;
-        if (surf) blurSurfaceRGBA32(surf, blur);
+        if (surf) blurSurfaceRGBA32(surf, std::max(1, (int)std::lround(blur * renderScale)));
     }
     if (!surf) return nullptr;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
@@ -2535,7 +2544,7 @@ int LuaUIImpl::logLineHeight(const std::string &text, int px, int wrapW)
     if (t) {
         int tw = 0, th = 0;
         SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
-        if (th > 0) h = th;
+        if (th > 0) h = (int)std::lround(th / renderScale);
         SDL_DestroyTexture(t);
     }
     logHeightCache[key] = h;
@@ -2602,8 +2611,8 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
                 SDL_Rect dst;
                 dst.x = (int)textX;
                 dst.y = (int)y;
-                dst.w = (int)(tw * l->textScale * scx);
-                dst.h = (int)(th * l->textScale * scy);
+                dst.w = (int)std::lround(tw * l->textScale * scx / renderScale);
+                dst.h = (int)std::lround(th * l->textScale * scy / renderScale);
                 if ((l->edgeARGB & 0xFF) > 0) {
                     std::string ekey = key + "|E" + std::to_string(out);
                     SDL_Texture *et = nullptr;
@@ -2619,8 +2628,8 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
                         SDL_Rect edst;
                         edst.x = (int)(dst.x - out * l->textScale * scx);
                         edst.y = (int)(dst.y - out * l->textScale * scy);
-                        edst.w = (int)(ew * l->textScale * scx);
-                        edst.h = (int)(eh * l->textScale * scy);
+                        edst.w = (int)std::lround(ew * l->textScale * scx / renderScale);
+                        edst.h = (int)std::lround(eh * l->textScale * scy / renderScale);
                         SDL_SetTextureAlphaMod(et, a);
                         SDL_RenderCopy(ren, et, nullptr, &edst);
                     }
@@ -2664,17 +2673,40 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     SDL_Rect dst;
     dst.x = (int)(ox + l->textMarginL * scx);
     dst.y = (int)(oy + l->textMarginT * scy);
-    dst.w = (int)(tw * l->textScale * scx);
-    dst.h = (int)(th * l->textScale * scy);
+    dst.w = (int)std::lround(tw * l->textScale * scx / renderScale);
+    dst.h = (int)std::lround(th * l->textScale * scy / renderScale);
     // Select-window labels (SelTxtNNN, created via insertTextLayer by
-    // legacygame.lua) are full-width rows; the native text layer centers the
-    // string horizontally and vertically inside the row box.
+    // legacygame.lua) are full-width rows: the native text layer centers the
+    // string horizontally in the row box and vertically in the layer height.
+    // (The script's y already accounts for the bar offset, so do not add any
+    // extra fixed shift: older builds subtracted 32px, which pushed the label
+    // onto the top edge for games whose select bar has a different height.)
     if (lowerAscii(l->key).rfind("seltxt", 0) == 0 && l->w > 0.f && l->h > 0.f) {
-        // The script positions SelTxtNNN at (barY + 32) inside the 1920x122
-        // Sys_Select bar; centre the label horizontally in the row and
-        // vertically on the bar art itself (bar centre = layer y - 32 + 61).
         dst.x = (int)(ox + (l->w * scx - dst.w) * 0.5f);
-        dst.y = (int)(oy - 32.f * scy + (l->h * scy - dst.h) * 0.5f);
+        dst.y = (int)(oy + (l->h * scy - dst.h) * 0.5f);
+    }
+    // Clip text to its layout box (inset by the Lua margins) like the native
+    // layer: save-page summaries etc. must not spill into the rows below when
+    // the wrapped text is taller than the box.
+    bool addedClip = false;
+    SDL_Rect oldClip{0, 0, 0, 0};
+    SDL_bool hadClip = SDL_RenderIsClipEnabled(ren);
+    if (l->w > 0.f && l->h > 0.f) {
+        SDL_RenderGetClipRect(ren, &oldClip);
+        float bx = ox + l->textMarginL * scx;
+        float by = oy + l->textMarginT * scy;
+        float bw = std::max(0.f, l->w - l->textMarginL - l->textMarginR) * scx;
+        float bh = std::max(0.f, l->h - l->textMarginT - l->textMarginB) * scy;
+        SDL_Rect clip{(int)std::floor(bx), (int)std::floor(by),
+                      (int)std::ceil(bw) + 1, (int)std::ceil(bh) + 1};
+        if (hadClip) {
+            int x1 = std::max(clip.x, oldClip.x), y1 = std::max(clip.y, oldClip.y);
+            int x2 = std::min(clip.x + clip.w, oldClip.x + oldClip.w);
+            int y2 = std::min(clip.y + clip.h, oldClip.y + oldClip.h);
+            clip = SDL_Rect{x1, y1, std::max(0, x2 - x1), std::max(0, y2 - y1)};
+        }
+        SDL_RenderSetClipRect(ren, &clip);
+        addedClip = true;
     }
     Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
     // Edge colour outline (script edgeColor): 1..3 px depending on font size.
@@ -2695,14 +2727,18 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
             SDL_Rect edst;
             edst.x = (int)(dst.x - out * l->textScale * scx);
             edst.y = (int)(dst.y - out * l->textScale * scy);
-            edst.w = (int)(ew * l->textScale * scx);
-            edst.h = (int)(eh * l->textScale * scy);
+            edst.w = (int)std::lround(ew * l->textScale * scx / renderScale);
+            edst.h = (int)std::lround(eh * l->textScale * scy / renderScale);
             SDL_SetTextureAlphaMod(et, a);
             SDL_RenderCopy(ren, et, nullptr, &edst);
         }
     }
     SDL_SetTextureAlphaMod(t, a);
     SDL_RenderCopy(ren, t, nullptr, &dst);
+    if (addedClip) {
+        if (hadClip) SDL_RenderSetClipRect(ren, &oldClip);
+        else SDL_RenderSetClipRect(ren, nullptr);
+    }
 }
 
 void LuaUIImpl::drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy, float alpha, float scx, float scy)
@@ -4998,6 +5034,19 @@ void LuaUI::shutdown()
     d_ = nullptr;
     if (G == nullptr || G == d_) G = nullptr;
 }
+void LuaUI::setRenderScale(float scale)
+{
+    if (!d_) return;
+    if (scale < 1.f) scale = 1.f;
+    if (scale > 3.f) scale = 3.f;
+    if (std::fabs(scale - d_->renderScale) < 0.001f) return;
+    d_->renderScale = scale;
+    for (auto &kv : d_->textTex)
+        if (kv.second) SDL_DestroyTexture(kv.second);
+    d_->textTex.clear();
+    d_->logHeightCache.clear();
+}
+
 
 void LuaUI::update(double dt)
 {

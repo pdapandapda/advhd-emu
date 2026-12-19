@@ -57,6 +57,10 @@ public:
     bool init(ResourceManager &res, const std::string &gameDir, const std::string &dataDir,
               SDL_Renderer *ren, const Callbacks &cb);
     void shutdown();
+    // Render scale of the frame target relative to the logical canvas (e.g.
+    // 1.5 when a 1280x720 game is shown in a 1920x1080 window).  Text
+    // textures are rasterised at px * scale so glyphs stay crisp.
+    void setRenderScale(float scale);
 
     void update(double dt);
     void render();

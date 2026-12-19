@@ -198,6 +198,8 @@ private:
     // AdvHD2 2.x (e.g. 210).  Used for version-specific native conventions.
     double engineVersion_ = 0;
     SDL_Texture *frameTex_ = nullptr;
+    int frameTexW_ = 0, frameTexH_ = 0;
+    float frameScaleX_ = 1.f, frameScaleY_ = 1.f;
     bool useFrameTarget_ = false;
     int aspectMode_ = 0; // 0 letterbox, 1 full stretch, 2 side cut (cover), 3 no scaling
     int lastOutW_ = 0, lastOutH_ = 0;
@@ -388,6 +390,11 @@ private:
     void computePresentRect(int ow, int oh, SDL_Rect &dst) const;
     void presentFrame();
     void setLogicalSize(int w, int h);
+    // Recreate/resize the offscreen frame target to match the current window
+    // presentation scale (>=1, capped) so UI text can be rasterised at the
+    // real output pixel density instead of being upscaled from the logical
+    // canvas.
+    void ensureFrameTarget();
     void windowToLogical(float wx, float wy, float &lx, float &ly) const;
     void applyWindowSize(int w, int h);
     void notifyScreenChanged();
@@ -635,6 +642,8 @@ bool Host::init()
     if (frameTex_ && SDL_SetRenderTarget(ren_, frameTex_) == 0) {
         SDL_SetRenderTarget(ren_, nullptr);
         SDL_SetTextureBlendMode(frameTex_, SDL_BLENDMODE_NONE);
+        frameTexW_ = SCREEN_W;
+        frameTexH_ = SCREEN_H;
         useFrameTarget_ = true;
     } else {
         if (frameTex_) { SDL_DestroyTexture(frameTex_); frameTex_ = nullptr; }
@@ -1606,21 +1615,65 @@ void Host::toggleFullscreen()
     logf("ui", "fullscreen=%d", (int)cfg_.fullscreen);
 }
 
+void Host::ensureFrameTarget()
+{
+    if (!useFrameTarget_) return;
+    if (SDL_GetRenderTarget(ren_) != nullptr) return; // only when drawing to the window
+    int ow = 0, oh = 0;
+    SDL_GetRendererOutputSize(ren_, &ow, &oh);
+    if (ow <= 0 || oh <= 0 || logicalW_ <= 0 || logicalH_ <= 0) return;
+    SDL_Rect dst;
+    computePresentRect(ow, oh, dst);
+    float s = 1.f;
+    if (dst.w > 0 && dst.h > 0)
+        s = std::max((float)dst.w / (float)logicalW_, (float)dst.h / (float)logicalH_);
+    if (s < 1.f) s = 1.f;
+    if (s > 2.f) s = 2.f;
+    int nw = std::max(1, (int)std::lround(logicalW_ * s));
+    int nh = std::max(1, (int)std::lround(logicalH_ * s));
+    if (frameTex_ && nw == frameTexW_ && nh == frameTexH_) {
+        frameScaleX_ = (float)frameTexW_ / (float)logicalW_;
+        frameScaleY_ = (float)frameTexH_ / (float)logicalH_;
+        luaUi_.setRenderScale((frameScaleX_ + frameScaleY_) * 0.5f);
+        return;
+    }
+    SDL_SetRenderTarget(ren_, nullptr);
+    if (frameTex_) { SDL_DestroyTexture(frameTex_); frameTex_ = nullptr; }
+    frameTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, nw, nh);
+    if (!frameTex_) {
+        useFrameTarget_ = false;
+        SDL_RenderSetLogicalSize(ren_, logicalW_, logicalH_);
+        return;
+    }
+    SDL_SetTextureBlendMode(frameTex_, SDL_BLENDMODE_NONE);
+    frameTexW_ = nw;
+    frameTexH_ = nh;
+    frameScaleX_ = (float)nw / (float)logicalW_;
+    frameScaleY_ = (float)nh / (float)logicalH_;
+    luaUi_.setRenderScale((frameScaleX_ + frameScaleY_) * 0.5f);
+    logf("ui", "render scale %.3f target %dx%d", frameScaleX_, nw, nh);
+}
+
 void Host::setLogicalSize(int w, int h)
 {
     if (w < 320 || h < 180) return;
     logicalW_ = w;
     logicalH_ = h;
     lastOutW_ = lastOutH_ = 0;
-    if (useFrameTarget_ && frameTex_) {
+    if (useFrameTarget_) {
         SDL_SetRenderTarget(ren_, nullptr);
-        SDL_DestroyTexture(frameTex_);
+        if (frameTex_) { SDL_DestroyTexture(frameTex_); frameTex_ = nullptr; }
+        frameTexW_ = frameTexH_ = 0;
         frameTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
         if (!frameTex_) {
             useFrameTarget_ = false;
             SDL_RenderSetLogicalSize(ren_, w, h);
         } else {
             SDL_SetTextureBlendMode(frameTex_, SDL_BLENDMODE_NONE);
+            frameTexW_ = w;
+            frameTexH_ = h;
+            frameScaleX_ = frameScaleY_ = 1.f;
+            ensureFrameTarget();
         }
     } else {
         SDL_RenderSetLogicalSize(ren_, w, h);
@@ -1659,6 +1712,7 @@ void Host::presentFrame()
     // leave the 1920x1080 frame target first: SDL_GetRendererOutputSize reports
     // the target dimensions while a render target is active
     SDL_SetRenderTarget(ren_, nullptr);
+    SDL_RenderSetScale(ren_, 1.f, 1.f);
     SDL_RenderSetViewport(ren_, nullptr);
     int ow = 0, oh = 0;
     SDL_GetRendererOutputSize(ren_, &ow, &oh);
@@ -2737,8 +2791,8 @@ void Host::capturePendingShot()
         // (1280x720) and only then scaled to the window.  Read that frame back
         // instead of the window back buffer: fewer pixels to read and the
         // back buffer content is undefined after present on GLES/EGL.
-        ow = logicalW_;
-        oh = logicalH_;
+        ow = frameTexW_ > 0 ? frameTexW_ : logicalW_;
+        oh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
         pendingShot_.resize((size_t)ow * oh * 4);
         bool readOk = false;
         if (SDL_SetRenderTarget(ren_, frameTex_) == 0) {
@@ -4131,7 +4185,11 @@ void Host::render()
 {
     if (opts_.noRender) return;
     ++frameStamp_;
-    if (useFrameTarget_ && frameTex_) SDL_SetRenderTarget(ren_, frameTex_);
+    if (useFrameTarget_) ensureFrameTarget();
+    if (useFrameTarget_ && frameTex_) {
+        SDL_SetRenderTarget(ren_, frameTex_);
+        SDL_RenderSetScale(ren_, frameScaleX_, frameScaleY_);
+    }
     if (movieActive_) {
         renderMovie();
         if (opts_.verbose) {
@@ -4192,14 +4250,16 @@ void Host::saveScreenshot(const std::string &path)
             logf("shot", "SetRenderTarget failed: %s", SDL_GetError());
             return;
         }
-        std::vector<uint8_t> fpix((size_t)logicalW_ * logicalH_ * 4);
-        int rc = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), logicalW_ * 4);
+        const int fw = frameTexW_ > 0 ? frameTexW_ : logicalW_;
+        const int fh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
+        std::vector<uint8_t> fpix((size_t)fw * fh * 4);
+        int rc = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), fw * 4);
         SDL_SetRenderTarget(ren_, nullptr);
         if (rc != 0) {
             logf("shot", "RenderReadPixels(frame) failed: %s", SDL_GetError());
             return;
         }
-        SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(fpix.data(), logicalW_, logicalH_, 32, logicalW_ * 4,
+        SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(fpix.data(), fw, fh, 32, fw * 4,
                                                                SDL_PIXELFORMAT_ABGR8888);
         if (!full) return;
         SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ABGR8888);
