@@ -68,6 +68,7 @@ struct Effect {
     bool started = false;
     float base[4] = {0, 0, 0, 0};
     bool haveBase = false;
+    bool consumed = false; // one-shot: after finishing it is not re-armed by startEffect
     int extra = 0;
 };
 
@@ -1614,7 +1615,7 @@ static void startEffects(std::vector<Effect> &list, const char *name)
 {
     for (auto &e : list) {
         if (name && name[0] && e.name != name) continue;
-        if (e.active) continue;
+        if (e.active || e.consumed) continue;
         e.active = true;
         e.started = true;
         e.haveBase = false;
@@ -2823,6 +2824,7 @@ void LuaUIImpl::tickEffects(double dt)
             if (done) {
                 e.active = false;
                 e.haveBase = false;
+                e.consumed = true;
             }
         }
     };
@@ -2838,7 +2840,7 @@ void LuaUIImpl::tickEffects(double dt)
                     float t = 0.f; bool done = effectProgress(e, now, t);
                     l->x = e.base[0] + e.d[0] * t;
                     l->y = e.base[1] + e.d[1] * t;
-                    if (done) { e.active = false; e.haveBase = false; }
+                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                 } else if (e.type == EFFECT_COLOR) {
                     float v[4] = {l->color.r, l->color.g, l->color.b, l->color.a};
                     if (!e.haveBase) { for (int i = 0; i < 4; ++i) e.base[i] = v[i]; e.haveBase = true; }
@@ -2847,13 +2849,13 @@ void LuaUIImpl::tickEffects(double dt)
                     l->color.g = std::max(0.f, std::min(1.f, e.base[1] + e.d[1] * t));
                     l->color.b = std::max(0.f, std::min(1.f, e.base[2] + e.d[2] * t));
                     l->color.a = std::max(0.f, std::min(1.f, e.base[3] + e.d[3] * t));
-                    if (done) { e.active = false; e.haveBase = false; }
+                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                 } else if (e.type == EFFECT_SCALE) {
                     if (!e.haveBase) { e.base[0] = l->sx; e.base[1] = l->sy; e.haveBase = true; }
                     float t = 0.f; bool done = effectProgress(e, now, t);
                     l->sx = e.base[0] + e.d[0] * t;
                     l->sy = e.base[1] + e.d[1] * t;
-                    if (done) { e.active = false; e.haveBase = false; }
+                    if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                 }
             }
             for (auto &sub : l->subs) {
@@ -2864,7 +2866,7 @@ void LuaUIImpl::tickEffects(double dt)
                         float t = 0.f; bool done = effectProgress(e, now, t);
                         sub.x = e.base[0] + e.d[0] * t;
                         sub.y = e.base[1] + e.d[1] * t;
-                        if (done) { e.active = false; e.haveBase = false; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                     } else if (e.type == EFFECT_COLOR) {
                         if (!e.haveBase) { e.base[0] = sub.color.r; e.base[1] = sub.color.g; e.base[2] = sub.color.b; e.base[3] = sub.color.a; e.haveBase = true; }
                         float t = 0.f; bool done = effectProgress(e, now, t);
@@ -2872,18 +2874,18 @@ void LuaUIImpl::tickEffects(double dt)
                         sub.color.g = std::max(0.f, std::min(1.f, e.base[1] + e.d[1] * t));
                         sub.color.b = std::max(0.f, std::min(1.f, e.base[2] + e.d[2] * t));
                         sub.color.a = std::max(0.f, std::min(1.f, e.base[3] + e.d[3] * t));
-                        if (done) { e.active = false; e.haveBase = false; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                     } else if (e.type == EFFECT_SCALE) {
                         if (!e.haveBase) { e.base[0] = sub.sx; e.base[1] = sub.sy; e.haveBase = true; }
                         float t = 0.f; bool done = effectProgress(e, now, t);
                         sub.sx = e.base[0] + e.d[0] * t;
                         sub.sy = e.base[1] + e.d[1] * t;
-                        if (done) { e.active = false; e.haveBase = false; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                     } else if (e.type == EFFECT_ROTATE) {
                         if (!e.haveBase) { e.base[0] = sub.rot; e.haveBase = true; }
                         float t = 0.f; bool done = effectProgress(e, now, t);
                         sub.rot = e.base[0] + e.d[0] * t;
-                        if (done) { e.active = false; e.haveBase = false; }
+                        if (done) { e.active = false; e.haveBase = false; e.consumed = true; }
                     }
                 }
             }
