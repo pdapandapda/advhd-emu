@@ -5022,6 +5022,30 @@ bool LuaUI::init(ResourceManager &res, const std::string &gameDir, const std::st
     return true;
 }
 
+void LuaUI::installMenuCompat()
+{
+    if (!d_ || !d_->L) return;
+    // Some newer script suites (e.g. KISAKUTACHI, engine 1.96 2019 build) call
+    // g_MenuMsgWin:InitGesture() from changeLanguage() / initSelect(), but no
+    // longer define the Lua method themselves: the native engine's message
+    // window class provides it (older suites such as Great Deceiver still ship
+    // the Lua implementation, which builds the click-wait arrow overlay).  This
+    // emulator's Arrow/ArrowView layers are already built by the script's
+    // message-window init, so provide a no-op native-hook fallback when the
+    // script lacks it; otherwise changeLanguage aborts with "attempt to call a
+    // nil value (method 'InitGesture')" and the choice window falls back to the
+    // host's plain boxes.  Must run after initSystemScreen() creates g_MenuMsgWin.
+    static const char *kInitGestureFallback =
+        "if type(g_MenuMsgWin) == 'table' and g_MenuMsgWin.InitGesture == nil then\n"
+        "  function g_MenuMsgWin:InitGesture(...) return true end\n"
+        "end";
+    if (luaL_dostring(d_->L, kInitGestureFallback) != LUA_OK) {
+        const char *m = lua_tostring(d_->L, -1);
+        d_->log("InitGesture fallback: %s", m ? m : "?");
+        lua_pop(d_->L, 1);
+    }
+}
+
 void LuaUI::shutdown()
 {
     if (!d_) return;

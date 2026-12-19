@@ -1058,6 +1058,7 @@ bool Host::init()
             if (luaUi_.hasFunction("checkInitVersion")) luaUi_.callVoid("checkInitVersion");
             bool a = luaUi_.callString("initLegacyGame", "config");
             bool b = luaUi_.callVoid("initSystemScreen");
+            luaUi_.installMenuCompat();
             bool c = luaUi_.callVoid("changeLanguage");
             logf("lua", "init sequence: initLegacyGame=%d initSystemScreen=%d changeLanguage=%d", (int)a, (int)b, (int)c);
             if (!luaUi_.lastError().empty()) logf("lua", "last error: %s", luaUi_.lastError().c_str());

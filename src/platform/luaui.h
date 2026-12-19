@@ -86,6 +86,10 @@ public:
     // Script-provided save comment (LegacyGame__lua_SetSaveComment).
     std::string saveComment() const;
     void clearSaveComment();
+    // Install no-op stubs for native message-window hooks missing from a
+    // script suite (currently g_MenuMsgWin:InitGesture); call after
+    // initSystemScreen() has created the message-window object.
+    void installMenuCompat();
     bool callVoid(const char *name);
     bool callMenuWindowMethod(const char *method);
     bool callInt(const char *name, int a);
