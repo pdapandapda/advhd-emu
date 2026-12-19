@@ -14,6 +14,7 @@ pkg_check_modules(SDL2_IMAGE REQUIRED IMPORTED_TARGET SDL2_image)
 pkg_check_modules(SDL2_MIXER REQUIRED IMPORTED_TARGET SDL2_mixer)
 pkg_check_modules(SDL2_TTF REQUIRED IMPORTED_TARGET SDL2_ttf)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 
 
 # ---------------------------------------------------------------------------
@@ -52,5 +53,6 @@ target_link_libraries(advhd-emu PRIVATE
     PkgConfig::SDL2_MIXER
     PkgConfig::SDL2_TTF
     PkgConfig::FFMPEG
+    PkgConfig::PNG
     lua53
 )
