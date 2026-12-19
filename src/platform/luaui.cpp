@@ -27,6 +27,7 @@ extern "C" {
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <sys/stat.h>
 #include <vector>
 
 
@@ -227,6 +228,14 @@ struct LuaUIImpl {
     std::unordered_map<std::string, std::shared_ptr<PnaFile>> pnaCache;
     std::unordered_map<std::string, PnaFile *> pnaFail; // dummy marker
     std::unordered_map<std::string, SDL_Texture *> texCache;
+    // Disk-file texture cache metadata (save thumbnails): lets a page refresh
+    // reuse the already decoded texture when the file is unchanged, and avoids
+    // decoding the PNG just to learn its dimensions in insertThumbnailLayer.
+    struct FileTexInfo {
+        long long mtimeSec = 0, mtimeNsec = 0, size = 0;
+        int w = 0, h = 0;
+    };
+    std::unordered_map<std::string, FileTexInfo> fileTexInfo;
     std::set<std::string> texFailed;
     std::unordered_map<std::string, SDL_Texture *> textTex;
     std::unordered_map<std::string, SDL_Texture *> blurTexCache; // setBlurCount image layers
@@ -408,11 +417,81 @@ struct LuaUIImpl {
         return t;
     }
 
+    static bool statFileInfo(const std::string &path, long long &sec, long long &nsec, long long &size)
+    {
+        struct stat st;
+        if (stat(path.c_str(), &st) != 0) return false;
+        sec = (long long)st.st_mtim.tv_sec;
+        nsec = (long long)st.st_mtim.tv_nsec;
+        size = (long long)st.st_size;
+        return true;
+    }
+
+    // Read image dimensions from the PNG IHDR without decoding the pixels.
+    static bool parseImageDims(const char *data, size_t len, int &w, int &h)
+    {
+        w = h = 0;
+        if (len >= 24 && (unsigned char)data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
+            const unsigned char *p = (const unsigned char *)data;
+            uint32_t ww = ((uint32_t)p[16] << 24) | ((uint32_t)p[17] << 16) | ((uint32_t)p[18] << 8) | p[19];
+            uint32_t hh = ((uint32_t)p[20] << 24) | ((uint32_t)p[21] << 16) | ((uint32_t)p[22] << 8) | p[23];
+            if (ww > 0 && hh > 0 && ww < 100000 && hh < 100000) {
+                w = (int)ww;
+                h = (int)hh;
+                return true;
+            }
+        }
+        if (len >= 4 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xD8) {
+            w = h = 1; // JPEG: dimensions are not needed by callers
+            return true;
+        }
+        if (len >= 2 && data[0] == 'B' && data[1] == 'M') {
+            w = h = 1;
+            return true;
+        }
+        return false;
+    }
+
+    static bool fileImageDims(const std::string &path, int &w, int &h)
+    {
+        w = h = 0;
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        char head[64];
+        size_t n = fread(head, 1, sizeof(head), f);
+        fclose(f);
+        if (parseImageDims(head, n, w, h)) return true;
+        // Unknown container: fall back to a full decode.
+        SDL_Surface *surf = IMG_Load(path.c_str());
+        if (!surf) return false;
+        w = surf->w;
+        h = surf->h;
+        SDL_FreeSurface(surf);
+        return w > 0 && h > 0;
+    }
+
     SDL_Texture *getFileTexture(const std::string &path)
     {
         std::string key = "file#" + path;
+        long long sec = 0, nsec = 0, sz = 0;
         auto it = texCache.find(key);
-        if (it != texCache.end()) return it->second;
+        if (!statFileInfo(path, sec, nsec, sz)) {
+            // File gone (slot erased / page switched): drop the cached texture.
+            if (it != texCache.end()) {
+                if (it->second) SDL_DestroyTexture(it->second);
+                texCache.erase(it);
+            }
+            fileTexInfo.erase(path);
+            return nullptr;
+        }
+        auto fi = fileTexInfo.find(path);
+        if (it != texCache.end() && fi != fileTexInfo.end() && fi->second.mtimeSec == sec &&
+            fi->second.mtimeNsec == nsec && fi->second.size == sz)
+            return it->second;
+        if (it != texCache.end()) {
+            if (it->second) SDL_DestroyTexture(it->second);
+            texCache.erase(it);
+        }
         // Save thumbnails are written while the page is open; do not cache
         // misses for disk files (a later save recreates the same path).
         std::string tmp;
@@ -420,6 +499,9 @@ struct LuaUIImpl {
         SDL_Texture *t = makeTexture(std::vector<uint8_t>(tmp.begin(), tmp.end()));
         if (!t) return nullptr;
         texCache[key] = t;
+        int w = 0, h = 0;
+        if (!parseImageDims(tmp.data(), tmp.size(), w, h)) { w = 1; h = 1; }
+        fileTexInfo[path] = { sec, nsec, sz, w, h };
         return t;
     }
 
@@ -1199,20 +1281,26 @@ static int ll_insertThumbnailLayer(lua_State *L)
     Layer *l = G->addLayer(s, key);
     l->type = LAYER_STD;
     // Save thumbnails are overwritten in place (<dataDir>/savedata/SaveNNN.png);
-    // drop any cached texture for this path so a refreshed page shows the new
-    // picture immediately instead of the previous save's thumbnail.
-    {
-        std::string fkey = std::string("file#") + (path ? path : "");
-        auto it = G->texCache.find(fkey);
-        if (it != G->texCache.end()) {
-            if (it->second) SDL_DestroyTexture(it->second);
-            G->texCache.erase(it);
+    // getFileTexture validates mtime+size instead of decoding again, so a
+    // refreshed page reuses textures of unchanged slots and only reloads the
+    // slot whose thumbnail was actually rewritten.
+    int iw = 0, ih = 0;
+    bool haveImg = false;
+    if (path && path[0]) {
+        long long sec = 0, nsec = 0, sz = 0;
+        if (LuaUIImpl::statFileInfo(path, sec, nsec, sz)) {
+            auto fi = G->fileTexInfo.find(path);
+            if (fi != G->fileTexInfo.end() && fi->second.mtimeSec == sec && fi->second.mtimeNsec == nsec &&
+                fi->second.size == sz && fi->second.w > 0 && fi->second.h > 0) {
+                iw = fi->second.w;
+                ih = fi->second.h;
+                haveImg = true;
+            } else {
+                haveImg = LuaUIImpl::fileImageDims(path, iw, ih);
+            }
         }
     }
-    SDL_Surface *surf = path[0] ? IMG_Load(path) : nullptr;
-    int iw = 0, ih = 0;
-    if (surf) { iw = surf->w; ih = surf->h; SDL_FreeSurface(surf); }
-    if (iw <= 0 || ih <= 0) {
+    if (!haveImg || iw <= 0 || ih <= 0) {
         // no thumbnail file yet (empty slot): do not create a layer
         G->removeLayer(s, key);
         lua_pushboolean(L, 0);
@@ -4788,6 +4876,7 @@ void LuaUI::shutdown()
     for (auto &kv : d_->fonts) if (kv.second) TTF_CloseFont(kv.second);
     d_->fonts.clear();
     d_->texCache.clear();
+    d_->fileTexInfo.clear();
     d_->textTex.clear();
     delete d_;
     d_ = nullptr;
