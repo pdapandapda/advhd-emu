@@ -999,6 +999,7 @@ bool Host::init()
             int lh = (int)std::lround(luaUi_.getGlobalNumber("APP_INTERNAL_HEIGHT", logicalH_));
             if (lw >= 320 && lh >= 180 && (lw != logicalW_ || lh != logicalH_)) setLogicalSize(lw, lh);
             engineVersion_ = luaUi_.callNumber("getGameEngineVersion", 0.0);
+            luaUi_.setEngineVersion(engineVersion_);
             if (opts_.verbose) logf("lua", "game engine version=%.2f", engineVersion_);
             luaUiStart_ = nowSec();
             // restore persisted script settings (confirm-dialog flags, text/auto

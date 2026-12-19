@@ -193,6 +193,7 @@ struct LuaUIImpl {
     SDL_Renderer *ren = nullptr;
     std::string gameDir, dataDir, fontPath;
     float renderScale = 1.f;
+    double engineVersion = 0.0;
     LuaUI::Callbacks cb;
     bool ok = true;
     bool logOn = false;
@@ -2682,8 +2683,16 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     // extra fixed shift: older builds subtracted 32px, which pushed the label
     // onto the top edge for games whose select bar has a different height.)
     if (lowerAscii(l->key).rfind("seltxt", 0) == 0 && l->w > 0.f && l->h > 0.f) {
+        // Old AdvHD (engine < 1.99, e.g. Yukan 1.10) positions the select
+        // label layer at (barY + 32) with the full bar height; the native
+        // text is centred on the bar, which means the layer box has a 32px
+        // extra top offset that must be removed.  Newer AdvHD (>= 1.99, e.g.
+        // Aphrodisiac) positions the box inside the bar already, so centre
+        // directly in the layer box.
+        double verNorm = engineVersion <= 10.0 ? engineVersion * 100.0 : engineVersion;
+        float offY = (verNorm >= 199.0 || verNorm <= 0.0) ? 0.f : -32.f * scy;
         dst.x = (int)(ox + (l->w * scx - dst.w) * 0.5f);
-        dst.y = (int)(oy + (l->h * scy - dst.h) * 0.5f);
+        dst.y = (int)(oy + offY + (l->h * scy - dst.h) * 0.5f);
     }
     // Clip text to its layout box (inset by the Lua margins) like the native
     // layer: save-page summaries etc. must not spill into the rows below when
@@ -3214,9 +3223,13 @@ static int ac_SetCursor(lua_State *L)
 }
 static int ac_IsMove(lua_State *L)
 {
-    // true while the mouse is actively moving (scripts use this to suppress
-    // gestures right after cursor motion)
-    lua_pushboolean(L, (G->now - G->lastMouseMoveAt) < 0.05);
+    // Native AutoCursor:IsMove() reports whether the built-in automatic
+    // cursor-move animation is currently moving the pointer.  This emulator
+    // never auto-moves the cursor, so it is always false.  (Returning "recent
+    // physical mouse motion" here made isGesture() return false whenever the
+    // user moved the pointer right before starting a swipe, which broke every
+    // follow-up right-drag gesture after fast-forward.)
+    lua_pushboolean(L, 0);
     return 1;
 }
 static int ac_AutoCursor(lua_State *L) { return 0; }
@@ -5034,6 +5047,11 @@ void LuaUI::shutdown()
     d_ = nullptr;
     if (G == nullptr || G == d_) G = nullptr;
 }
+void LuaUI::setEngineVersion(double v)
+{
+    if (d_) d_->engineVersion = v;
+}
+
 void LuaUI::setRenderScale(float scale)
 {
     if (!d_) return;

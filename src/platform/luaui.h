@@ -61,6 +61,7 @@ public:
     // 1.5 when a 1280x720 game is shown in a 1920x1080 window).  Text
     // textures are rasterised at px * scale so glyphs stay crisp.
     void setRenderScale(float scale);
+    void setEngineVersion(double v);
 
     void update(double dt);
     void render();
