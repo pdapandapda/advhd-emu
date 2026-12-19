@@ -3826,13 +3826,17 @@ void Host::renderScene()
         // by the game's script suite (getGameEngineVersion()).  Suites report
         // either an integer-style version (110, 200, 210) or a float one
         // (1.96, 1.99), so normalise both to the 110/200 scale first.
-        //  - Old AdvHD (< 1.99, e.g. Yukan 1.10 / GD 1.96): (x, y) is an
-        //    offset from the canvas centre.
-        //  - AdvHD 1.99+ / AdvHD2 (Aphrodisiac 1.99, SLEEPLESS 2.00, Ryu 2.10):
-        //    the layer's top-left corner is placed at (x, y) on the internal
-        //    canvas.
+        //  - Very old AdvHD 1.1x (Yukan 110): (x, y) is an offset from the
+        //    canvas centre (zoom effects scale around the screen centre).
+        //  - AdvHD 1.96+ / AdvHD2 (Great Deceiver 1.96, Aphrodisiac 1.99,
+        //    SLEEPLESS 2.00, Ryu 2.10): the layer's top-left corner is placed
+        //    at (x, y) on the internal canvas.  GD exposes this via its
+        //    1920x1200 backgrounds/tachie-e (pivot 0 puts BG_02A_S at y=0
+        //    and the 772x1638 E鬼作兄弟 PNA at (635,85), matching the native
+        //    engine; a centre anchor shifted them up 60px / right-up by
+        //    (574,279) respectively).
         double verNorm = engineVersion_ <= 10.0 ? engineVersion_ * 100.0 : engineVersion_;
-        int pivot = verNorm >= 199.0 ? 0 : 1;
+        int pivot = (verNorm > 0.0 && verNorm < 150.0) ? 1 : 0;
         drawTextureRect(tx->t, (int)lround(L->x), (int)lround(L->y), w, h, pivot, L->alpha, L->rot,
                         L->p[0], L->p[1], L->p[2]);
     }
