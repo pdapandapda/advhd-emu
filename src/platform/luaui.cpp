@@ -393,19 +393,47 @@ struct LuaUIImpl {
             texFailed.insert(key);
             return nullptr;
         }
-        SDL_Texture *t = makeTexture(pl->png);
+        SDL_Texture *t = makeTexture(pl->png, true);
         if (!t) { texFailed.insert(key); return nullptr; }
         texCache[key] = t;
         return t;
     }
 
-    SDL_Texture *makeTexture(const std::vector<uint8_t> &bytes)
+    // Archive/PNA PNGs are stored with premultiplied alpha (WillPlus GDI+
+    // AlphaBlend convention); SDL expects straight alpha.  Un-premultiply so
+    // anti-aliased edges don't get darkened twice.
+    static SDL_Surface *unpremultipliedCopy(SDL_Surface *src)
+    {
+        if (!src) return nullptr;
+        SDL_Surface *c = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
+        if (!c) return nullptr;
+        if (SDL_LockSurface(c) != 0) return c;
+        Uint8 *p = (Uint8 *)c->pixels;
+        for (int y = 0; y < c->h; ++y) {
+            Uint8 *row = p + (size_t)y * c->pitch;
+            for (int x = 0; x < c->w; ++x) {
+                Uint8 *px = row + (size_t)x * 4;
+                unsigned a = px[3];
+                if (a == 0 || a == 255) continue;
+                for (int k = 0; k < 3; ++k)
+                    px[k] = (Uint8)std::min(255u, ((unsigned)px[k] * 255u + a / 2u) / a);
+            }
+        }
+        SDL_UnlockSurface(c);
+        return c;
+    }
+
+    SDL_Texture *makeTexture(const std::vector<uint8_t> &bytes, bool unpremultiply = false)
     {
         if (bytes.empty()) return nullptr;
         SDL_RWops *rw = SDL_RWFromConstMem(bytes.data(), (int)bytes.size());
         if (!rw) return nullptr;
         SDL_Surface *surf = IMG_Load_RW(rw, 1);
         if (!surf) return nullptr;
+        if (unpremultiply) {
+            SDL_Surface *unp = unpremultipliedCopy(surf);
+            if (unp) { SDL_FreeSurface(surf); surf = unp; }
+        }
         SDL_Texture *t = SDL_CreateTextureFromSurface(ren, surf);
         SDL_FreeSurface(surf);
         if (t) {
@@ -515,7 +543,7 @@ struct LuaUIImpl {
         else if (!file.empty()) {
             if (!res->read(file, ResKind::Graphic, tmp)) { texFailed.insert(key); return nullptr; }
         } else { texFailed.insert(key); return nullptr; }
-        SDL_Texture *t = makeTexture(tmp);
+        SDL_Texture *t = makeTexture(tmp, true);
         if (!t) { texFailed.insert(key); return nullptr; }
         texCache[key] = t;
         return t;

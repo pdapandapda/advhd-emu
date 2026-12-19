@@ -1134,6 +1134,33 @@ void Host::shutdown()
     SDL_Quit();
 }
 
+// Images packed in AdvHD archives / PNA layers by WillPlus tools are stored
+// with *premultiplied* alpha (RGB already scaled by A), matching the game's
+// GDI+ AlphaBlend compositing.  SDL blends straight alpha, so feeding the raw
+// pixels directly double-multiplies anti-aliased edges and leaves dark seam
+// lines where a face/expression patch is pasted over the body sprite.
+// Un-premultiply once right after decoding so every blend path is correct.
+static SDL_Surface *unpremultipliedCopy(SDL_Surface *src)
+{
+    if (!src) return nullptr;
+    SDL_Surface *c = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
+    if (!c) return nullptr;
+    if (SDL_LockSurface(c) != 0) return c;
+    Uint8 *p = (Uint8 *)c->pixels;
+    for (int y = 0; y < c->h; ++y) {
+        Uint8 *row = p + (size_t)y * c->pitch;
+        for (int x = 0; x < c->w; ++x) {
+            Uint8 *px = row + (size_t)x * 4;
+            unsigned a = px[3];
+            if (a == 0 || a == 255) continue;
+            for (int k = 0; k < 3; ++k)
+                px[k] = (Uint8)std::min(255u, ((unsigned)px[k] * 255u + a / 2u) / a);
+        }
+    }
+    SDL_UnlockSurface(c);
+    return c;
+}
+
 SDL_Texture *Host::makeTextureFromMemory(const std::vector<uint8_t> &bytes, int &w, int &h)
 {
     w = h = 0;
@@ -1142,6 +1169,8 @@ SDL_Texture *Host::makeTextureFromMemory(const std::vector<uint8_t> &bytes, int 
     if (!rw) return nullptr;
     SDL_Surface *surf = IMG_Load_RW(rw, 1);
     if (!surf) return nullptr;
+    SDL_Surface *unp = unpremultipliedCopy(surf);
+    if (unp) { SDL_FreeSurface(surf); surf = unp; }
     w = surf->w;
     h = surf->h;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren_, surf);
@@ -1322,6 +1351,8 @@ Host::Tex *Host::getSceneTex(const std::string &image, const std::vector<uint16_
                         if (!rw) continue;
                         SDL_Surface *src = IMG_Load_RW(rw, 1);
                         if (!src) continue;
+                        SDL_Surface *unp = unpremultipliedCopy(src);
+                        if (unp) { SDL_FreeSurface(src); src = unp; }
                         SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_BLEND);
                         if (pl.opacity > 0.0 && pl.opacity < 0.999)
                             SDL_SetSurfaceAlphaMod(src, (Uint8)std::max(0, std::min(255, (int)lround(pl.opacity * 255.0))));
