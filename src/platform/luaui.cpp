@@ -4865,7 +4865,14 @@ void LuaUI::update(double dt)
     // MessageWindow MenuEffect / button focus / hover toolbar).
     if (d_->initialized && hasFunction("isSystemEffect")) {
         static const char *kMsgUpdate =
-            "if g_MenuMsgWin and g_MenuMsgWin.MenuEffect then g_MenuMsgWin:MenuEffect() end";
+            "if g_MenuMsgWin and g_MenuMsgWin.MenuEffect then g_MenuMsgWin:MenuEffect() end\n"
+            // The native engine refreshes the toolbar button states (active
+            // check marks, enable/disable, lock/skip icons) through the
+            // script's global setButtonState() whenever state changes; the
+            // script only calls it from openMessageWindowWoEffect itself, so
+            // without this poll the clothing check mark only updates after the
+            // toolbar is rebuilt (e.g. on hover refresh).
+            "if setButtonState then setButtonState() end";
         if (luaL_dostring(d_->L, kMsgUpdate) != LUA_OK) d_->setErr("msgUpdate");
     }
     // Native per-frame select-window poll: the native engine calls the script's
