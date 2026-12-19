@@ -133,6 +133,8 @@ private:
     bool luaInitTried_ = false;
     bool luaMsgOpen_ = false;
     bool luaButtonsPending_ = false;
+    bool luaMenuTrackInit_ = false;
+    float luaMenuTrackX_ = 0.f, luaMenuTrackY_ = 0.f;
     bool luaMsgOutEndSent_ = false;
     bool cmdTextInputOn_ = false;
     uint64_t luaMsgSerial_ = 0;
@@ -3535,9 +3537,28 @@ void Host::updateLuaMessageWindow()
     if (!vis && advancing && luaMsgOpen_ && inGame) vis = true;
     luaUi_.setMessageOpen(vis);
     if (!luaUi_.hasMessageWindow()) return;
+    // The toolbar layer (MsgMenu01) also moves when it hops up on hover
+    // (Ryu: y 554 -> 514).  bt_init caches each button's DRAW_POS at the old
+    // position, so hover/click selection fails after the hop until the script
+    // rebuilds the buttons.  Track the layer position and rebuild once the
+    // move/slide effect has settled.
+    if (luaMsgOpen_) {
+        float mx = 0.f, my = 0.f;
+        if (luaUi_.layerPos("system", "MsgMenu01", mx, my)) {
+            if (!luaMenuTrackInit_) {
+                luaMenuTrackInit_ = true;
+                luaMenuTrackX_ = mx; luaMenuTrackY_ = my;
+            } else if (std::fabs(mx - luaMenuTrackX_) > 0.25f || std::fabs(my - luaMenuTrackY_) > 0.25f) {
+                luaMenuTrackX_ = mx; luaMenuTrackY_ = my;
+                luaButtonsPending_ = true;
+            }
+        }
+    } else {
+        luaMenuTrackInit_ = false;
+    }
     if (luaButtonsPending_ && luaMsgOpen_ &&
-        !luaUi_.hasActiveEffect("system", "Msg01", "WndDisp") &&
-        !luaUi_.hasActiveEffect("system", "MsgMenu01", "WndDisp")) {
+        !luaUi_.hasActiveEffect("system", "Msg01", nullptr) &&
+        !luaUi_.hasActiveEffect("system", "MsgMenu01", nullptr)) {
         luaButtonsPending_ = false;
         if (luaUi_.hasFunction("openMessageWindowWoEffect")) {
             bool okW = luaUi_.callVoid("openMessageWindowWoEffect");
@@ -3566,6 +3587,7 @@ void Host::updateLuaMessageWindow()
         // (see updateLuaMessageWindow), like the script's own
         // changeMessageWindow does after the window layout settles.
         luaButtonsPending_ = true;
+        luaMenuTrackInit_ = false;
         if (opts_.verbose) logf("lua", "openMessageWindow=%d err=%s", (int)okOpen, luaUi_.lastError().c_str());
     } else if (!vis && luaMsgOpen_) {
         luaUi_.callVoid("closeMessageWindow");

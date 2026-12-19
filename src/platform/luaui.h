@@ -117,6 +117,8 @@ public:
     bool hasMessageWindow() const;
     // True while a layer/sub-layer effect with the given name is running.
     bool hasActiveEffect(const char *setName, const char *key, const char *name) const;
+    // Current layer position (for tracking message-window slide/hopup).
+    bool layerPos(const char *setName, const char *key, float &x, float &y) const;
     // Mirror VM message visibility into LUA_STATE_MSGOPEN / MSGHIDE.
     void setMessageOpen(bool open);
     void setMessageHidden(bool hidden);

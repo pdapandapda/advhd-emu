@@ -5392,6 +5392,16 @@ bool LuaUI::hasMessageWindow() const
     return s && (d_->findLayer(s, "Txt01") || d_->findLayer(s, "Msg01"));
 }
 
+bool LuaUI::layerPos(const char *setName, const char *key, float &x, float &y) const
+{
+    if (!d_) return false;
+    LayerSet *s = d_->getSet(setName);
+    Layer *l = d_->findLayer(s, key);
+    if (!l) return false;
+    x = l->x; y = l->y;
+    return true;
+}
+
 bool LuaUI::hasActiveEffect(const char *setName, const char *key, const char *name) const
 {
     if (!d_) return false;
@@ -5413,12 +5423,17 @@ void LuaUI::setMessageText(const std::string &name, const std::string &body)
     if (!s) return;
     Layer *txt = d_->findLayer(s, "Txt01");
     if (txt && txt->isText) {
+        // Keep the fill/edge colours the script configured through
+        // changeColor()/fi_add(); newer suites (e.g. Ryu) use dark body text
+        // with a white edge, so forcing white here turned the whole message
+        // white.  Only fall back to white when the layer was never styled.
         txt->text = body;
         txt->fontSize = 32;
-        txt->textARGB = 0xFFFFFFFF;
-        txt->textHasColor = true;
-        txt->textColor[0] = txt->textColor[1] = txt->textColor[2] = txt->textColor[3] = 1.f;
-        txt->textScale = 1.f;
+        if (!txt->textHasColor) {
+            txt->textARGB = 0xFFFFFFFF;
+            txt->textColor[0] = txt->textColor[1] = txt->textColor[2] = txt->textColor[3] = 1.f;
+        }
+        if (txt->textScale <= 0.f || txt->textScale > 4.f) txt->textScale = 1.f;
         if (txt->w < 32.f) txt->w = 1600.f;
     }
     Layer *nm = d_->findLayer(s, "Name01");
@@ -5428,10 +5443,11 @@ void LuaUI::setMessageText(const std::string &name, const std::string &body)
         nm->visible = !name.empty();
         nm->text = name;
         nm->fontSize = 38;
-        nm->textARGB = 0xFFE4AAFF; // RGBA packing (was 0xFFFFE4AA ARGB)
-        nm->textHasColor = true;
-        nm->textColor[0] = 1.f; nm->textColor[1] = 228.f / 255.f; nm->textColor[2] = 170.f / 255.f; nm->textColor[3] = 1.f;
-        nm->textScale = 1.f;
+        if (!nm->textHasColor) {
+            nm->textARGB = 0xFFE4AAFF;
+            nm->textColor[0] = 1.f; nm->textColor[1] = 228.f / 255.f; nm->textColor[2] = 170.f / 255.f; nm->textColor[3] = 1.f;
+        }
+        if (nm->textScale <= 0.f || nm->textScale > 4.f) nm->textScale = 1.f;
         if (nm->w >= 32.f && nm->w < 400.f) nm->w = 700.f;
     }
 }
