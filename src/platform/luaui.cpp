@@ -5470,8 +5470,13 @@ bool LuaUI::startSelectMenu(const std::vector<std::string> &texts)
 int LuaUI::selectItemAt(int x, int y) const
 {
     if (!d_ || !d_->scriptSelectActive) return -1;
+    // Only pick a choice when the select window's "system" layer set is the
+    // active input target.  If another modal Lua menu (save/load page, config,
+    // confirm dialog, ...) is open on top, clicks belong to that menu and must
+    // not fall through to the choice bars underneath.
     LayerSet *s = d_->getSet("system");
     if (!s) return -1;
+    if (d_->inputSet() != s) return -1;
     for (size_t i = 0; i < d_->selectTexts.size(); ++i) {
         char key[32];
         snprintf(key, sizeof(key), "SelWnd%03zu", i + 1);

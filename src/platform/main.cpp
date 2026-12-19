@@ -2128,7 +2128,8 @@ void Host::handleEvent(const SDL_Event &ev)
         // the cursor even though the script's own button event mapping uses
         // native sublayer ids we don't reproduce exactly.
         if (ev.button.button == SDL_BUTTON_LEFT && luaSelectHandled_ &&
-            game_.state() == RunState::WaitingChoice) {
+            game_.state() == RunState::WaitingChoice &&
+            overlay_ == Overlay::None && !luaPaused_ && !luaModalWait_) {
             int idx = luaUi_.selectItemAt((int)lx, (int)ly);
             if (idx >= 0 && idx < (int)game_.choices().size()) {
                 if (opts_.verbose) logf("ui", "choice picked %d (script select window)", idx);
