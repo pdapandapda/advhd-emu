@@ -133,6 +133,7 @@ struct Layer {
     bool logInited = false;
     bool isLog = false;
     bool isThumbnail = false;
+    bool thumbFitted = false; // size resolved from the slot frame PNA rect
     // insertPreviewLayer / RequestPreview: layer shows a snapshot of the live
     // screen (config preview panel); RECT (if set) selects a sub-view.
     bool isPreview = false;
@@ -1347,6 +1348,43 @@ static int ll_clearHitTestAll(lua_State *L)
     }
     return 0;
 }
+// Save thumbnails: scripts call insertThumbnailLayer(...) with only a file
+// path and then position the layer; the native engine sizes the picture to
+// match the slot art's image frame.  Find that frame from the sibling PNA
+// layers in the same set (the placeholder/card model contains a sublayer whose
+// positioned rect starts at the thumbnail's position), so no per-game size
+// constant is needed.
+static bool findThumbnailFrame(Layer *l, float &fw, float &fh)
+{
+    if (!G || !l) return false;
+    LayerSet *home = nullptr;
+    for (auto &sp : G->sets)
+        for (auto &lp : sp->layers) if (lp.get() == l) { home = sp.get(); break; }
+    if (!home) return false;
+    bool found = false;
+    float bestScore = 1e30f;
+    for (auto &lp : home->layers) {
+        Layer *c = lp.get();
+        if (!c || c == l || (c->type != LAYER_PNA && c->type != LAYER_REF)) continue;
+        for (auto &sb : c->subs) {
+            if (sb.w < 32.f || sb.h < 16.f) continue;
+            float sx = c->x + sb.x * c->sx;
+            float sy = c->y + sb.y * c->sy;
+            float dx = std::fabs(sx - l->x), dy = std::fabs(sy - l->y);
+            if (dx > 2.f || dy > 2.f) continue;
+            float ar = sb.w / sb.h;
+            float arPenalty = std::fabs(ar - 16.f / 9.f);
+            if (arPenalty > 0.25f) continue; // thumbnail frames are 16:9
+            float score = dx + dy + arPenalty * 10.f;
+            if (!found || score < bestScore) {
+                found = true; bestScore = score;
+                fw = sb.w; fh = sb.h;
+            }
+        }
+    }
+    return found;
+}
+
 static int ll_setParam(lua_State *L)
 {
     // setParam(setName, key, param, a,b,c,d)
@@ -1357,7 +1395,10 @@ static int ll_setParam(lua_State *L)
     float c = (float)optNum(L, 7, 0), d = (float)optNum(L, 8, 0);
     if (!l) return 0;
     switch (param) {
-    case PARAM_POS: l->x = a; l->y = b; break;
+    case PARAM_POS:
+        if (l->isThumbnail && (std::fabs(l->x - a) > 0.1f || std::fabs(l->y - b) > 0.1f))
+            l->thumbFitted = false;
+        l->x = a; l->y = b; break;
     case PARAM_SIZE: l->w = a; l->h = b; break;
     case PARAM_COLOR: l->color.r = a; l->color.g = b; l->color.b = c; l->color.a = d; break;
     case PARAM_SCALE: l->sx = a; l->sy = b; break;
@@ -2462,6 +2503,15 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
 void LuaUIImpl::drawSub(LayerSet *s, Layer *l, SubLayer &sub, float ox, float oy, float alpha, float scx, float scy)
 {
     if (!sub.visible) return;
+    if (l->isThumbnail && !l->thumbFitted) {
+        float fw = 0.f, fh = 0.f;
+        if (findThumbnailFrame(l, fw, fh)) {
+            l->w = fw; l->h = fh;
+            sub.w = sub.defW = fw;
+            sub.h = sub.defH = fh;
+            l->thumbFitted = true;
+        }
+    }
     // hitTest is a pure input flag; visibility is controlled by color alpha.
     // Older AdvHD scripts (e.g. SLEEPLESS) reuse the visible button image as
     // the hit sublayer, so skipping hitTest sublayers would hide the buttons.
