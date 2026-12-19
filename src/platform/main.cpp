@@ -396,6 +396,7 @@ private:
     Uint32 lastCaptureMs_ = 0;
     bool luaPrevHopup_ = false;
     bool luaPrevHopupInit_ = false;
+    int pendingSavePageRefresh_ = 0; // frames left to tell the save page to rebuild after saving
     bool pendingStopSkip_ = false;
     std::string registryPath() const { return pathJoin(dataDir_, "lua_registry.txt"); }
 
@@ -772,13 +773,13 @@ bool Host::init()
                 // script saves 1-based normal slot numbers (1..100)
                 if (arg >= 1 && arg <= kNormalSlotCount) {
                     capturePendingShot();
-                    doSaveSlot(arg - 1);
+                    if (doSaveSlot(arg - 1)) pendingSavePageRefresh_ = 12; // poke script SaveJob for ~1s until page active
                 }
                 break;
             case RQ_QUICKSAVEGAME: {
                 // quick save: use quick slot 1 (internal 100)
                 capturePendingShot();
-                doSaveSlot(kQuickSlotBase);
+                if (doSaveSlot(kQuickSlotBase)) pendingSavePageRefresh_ = 12;
                 break;
             }
             case RQ_LOADGAME:
@@ -1227,6 +1228,54 @@ Host::Tex *Host::getTex(ResKind kind, const std::string &rawName)
     return &res.first->second;
 }
 
+// PNA records with reserved==3 are soft shade overlays (e.g. crying-face
+// under-eye/cheek shadow) meant to be composited with an overlay blend, not
+// normal alpha: normal alpha turns the dark brown shade into gray "panda eye"
+// smudges.  Overlay keeps the skin hue and produces the intended flushed look.
+static void blitSurfaceOverlay(SDL_Surface *dst, SDL_Surface *src, int dx, int dy, float alphaMul)
+{
+    if (!dst || !src || !dst->pixels || !src->pixels) return;
+    if (src->format->format != SDL_PIXELFORMAT_ABGR8888) {
+        SDL_Surface *conv = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
+        if (!conv) return;
+        blitSurfaceOverlay(dst, conv, dx, dy, alphaMul);
+        SDL_FreeSurface(conv);
+        return;
+    }
+    if (SDL_LockSurface(dst) != 0) return;
+    if (SDL_LockSurface(src) != 0) { SDL_UnlockSurface(dst); return; }
+    const Uint8 *sp = (const Uint8 *)src->pixels;
+    Uint8 *dp = (Uint8 *)dst->pixels;
+    for (int y = 0; y < src->h; ++y) {
+        int ty = dy + y;
+        if (ty < 0 || ty >= dst->h) continue;
+        const Uint8 *srow = sp + (size_t)y * src->pitch;
+        Uint8 *drow = dp + (size_t)ty * dst->pitch;
+        for (int x = 0; x < src->w; ++x) {
+            int tx = dx + x;
+            if (tx < 0 || tx >= dst->w) continue;
+            const Uint8 *s = srow + (size_t)x * 4;
+            Uint8 *d = drow + (size_t)tx * 4;
+            float a = (s[3] / 255.0f) * alphaMul;
+            if (a <= 0.0f) continue;
+            for (int c = 0; c < 3; ++c) {
+                float D = d[c] / 255.0f;
+                float S = s[c] / 255.0f;
+                float B = (D < 0.5f) ? (2.0f * D * S) : (1.0f - 2.0f * (1.0f - D) * (1.0f - S));
+                float O = D * (1.0f - a) + B * a;
+                int v = (int)(O * 255.0f + 0.5f);
+                d[c] = (Uint8)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+            float da = d[3]; // keep destination alpha unchanged (surfaces are opaque unless clipped)
+            (void)da;
+            int na = (int)(s[3] * alphaMul + d[3]);
+            d[3] = (Uint8)(na > 255 ? 255 : na);
+        }
+    }
+    SDL_UnlockSurface(src);
+    SDL_UnlockSurface(dst);
+}
+
 Host::Tex *Host::getSceneTex(const std::string &image, const std::vector<uint16_t> &frames)
 {
     // Plain PNG/BMP scene images use the normal cache.
@@ -1277,7 +1326,22 @@ Host::Tex *Host::getSceneTex(const std::string &image, const std::vector<uint16_
                         if (pl.opacity > 0.0 && pl.opacity < 0.999)
                             SDL_SetSurfaceAlphaMod(src, (Uint8)std::max(0, std::min(255, (int)lround(pl.opacity * 255.0))));
                         SDL_Rect dst{pl.x, pl.y, pl.w > 0 ? pl.w : src->w, pl.h > 0 ? pl.h : src->h};
-                        if (src->w == dst.w && src->h == dst.h) SDL_BlitSurface(src, nullptr, surf, &dst);
+                        if (pl.reserved == 3) {
+                            // Soft shade overlay (crying face under-eye flush)
+                            SDL_Surface *scaled = src;
+                            if (src->w != dst.w || src->h != dst.h) {
+                                scaled = SDL_CreateRGBSurfaceWithFormat(0, dst.w, dst.h, 32, SDL_PIXELFORMAT_ABGR8888);
+                                if (scaled) {
+                                    SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_NONE);
+                                    SDL_BlitScaled(src, nullptr, scaled, nullptr);
+                                }
+                            }
+                            if (scaled) {
+                                float am = (pl.opacity > 0.0 && pl.opacity < 0.999) ? (float)pl.opacity : 1.0f;
+                                blitSurfaceOverlay(surf, scaled, pl.x, pl.y, am);
+                            }
+                            if (scaled != src) SDL_FreeSurface(scaled);
+                        } else if (src->w == dst.w && src->h == dst.h) SDL_BlitSurface(src, nullptr, surf, &dst);
                         else SDL_BlitScaled(src, nullptr, surf, &dst);
                         SDL_FreeSurface(src);
                     }
@@ -4371,6 +4435,17 @@ int Host::run()
                 else SDL_StopTextInput();
             }
             luaUi_.update(dt);
+            if (pendingSavePageRefresh_ > 0) {
+                // A save completed.  The save page rebuilds slot cards (summary text,
+                // date, NEW badge, thumbnail) when the script's SaveJob turns 1 and its
+                // next MenuAddFrame runs.  The empty-slot path sets that itself, but the
+                // overwrite-confirm path ends with SaveJob=0 and g_SavedDataUpdateWeight
+                // stuck true, so nothing refreshed and the page could lock up.  Poke
+                // SaveJob once the config menu is active again (after the confirm dialog
+                // closes) and stop trying after ~1s.
+                --pendingSavePageRefresh_;
+                if (luaUi_.pokeSavePageRebuild()) pendingSavePageRefresh_ = 0;
+            }
             updateLuaMessageWindow();
             // The script disables save/load/config while skipping (its
             // checkOverlayFunction rule) and expects the native engine to

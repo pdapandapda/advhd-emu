@@ -171,6 +171,9 @@ public:
     // currently displayed (works around the script's stale-beforePage call,
     // mirroring the original engine's post-save updateNewIconC callback).
     void syncConfigTabs();
+    // Ask the save/load page to rebuild its slot cards after a save (sets the
+    // script's SaveJob=1 when the config menu is active).  Returns true when done.
+    bool pokeSavePageRebuild();
 
 private:
     LuaUIImpl *d_ = nullptr;

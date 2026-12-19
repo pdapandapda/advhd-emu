@@ -5738,6 +5738,28 @@ bool LuaUI::flushRegistryFile(const std::string &path)
     return ok;
 }
 
+bool LuaUI::pokeSavePageRebuild()
+{
+    if (!d_ || !d_->L || !d_->initialized) return false;
+    static const char *kPoke =
+        "local p = g_Menu and g_Menu.Config and g_Menu.Config.ptr\n"
+        "if p and p.SaveJob ~= nil then\n"
+        "  if p.GetMenuActive and not p:GetMenuActive() then return 0 end\n"
+        "  p.SaveJob = 1\n"
+        "  return 1\n"
+        "end\n"
+        "return 0";
+    if (luaL_dostring(d_->L, kPoke) != LUA_OK) {
+        const char *m = lua_tostring(d_->L, -1);
+        d_->log("pokeSavePageRebuild: %s", m ? m : "?");
+        lua_pop(d_->L, 1);
+        return false;
+    }
+    bool done = lua_tointeger(d_->L, -1) != 0;
+    lua_pop(d_->L, 1);
+    return done;
+}
+
 void LuaUI::syncConfigTabs()
 {
     if (!d_ || !d_->L) return;
