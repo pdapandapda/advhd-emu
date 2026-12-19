@@ -2920,11 +2920,6 @@ bool Host::doLoadFile(const std::string &path, const char *okToast)
     audioStopChannel("*", 0);
     titleMusicOn_ = false;
     if (!game_.currentBgm().empty()) audioPlayBgm(game_.currentBgm());
-    // Drop any Lua modal/title layers that were open when the load started
-    // (e.g. --continue from the title screen): the script's own load flow
-    // closes its config page, but an engine-initiated load at the title would
-    // otherwise leave the title layers covering the restored scene.
-    if (luaReady_) luaUi_.dropModalMenus();
     logf("save", "loaded %s (%s)", path.c_str(), game_.currentScript().c_str());
     toast(okToast);
     // The script's load-confirm path disables g_MenuMsgWin.MenuInf while the
@@ -2943,7 +2938,19 @@ void Host::doContinue()
         toast("没有可继续的存档，请先保存进度");
         return;
     }
-    doLoadFile(p);
+    if (!doLoadFile(p)) return;
+    // Engine-initiated load from the title screen: the title's openTitle()
+    // put the Lua UI / host into modal-wait; loading bypassed the script's
+    // own load-confirm path, so close the title layers and release the wait
+    // here.  Script-requested loads (Request(LOADGAME) / QuickLoad from the
+    // Lua UI) must NOT do this: they run inside a Lua callback and the script
+    // itself tears down its menus and unpauses afterwards.
+    luaPaused_ = false;
+    luaModalWait_ = false;
+    if (luaReady_) {
+        luaUi_.clearPaused();
+        luaUi_.dropModalMenus();
+    }
 }
 
 void Host::returnToTitle()

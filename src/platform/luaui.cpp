@@ -5968,6 +5968,11 @@ void LuaUI::syncConfigTabs()
     }
 }
 
+void LuaUI::clearPaused()
+{
+    if (d_) d_->paused = false;
+}
+
 void LuaUI::dropModalMenus()
 {
     if (!d_ || !d_->L) return;

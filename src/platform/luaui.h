@@ -166,6 +166,7 @@ public:
     // Drop open config/confirm menus in the script state (used when the game
     // returns to the title screen while a modal menu is still open).
     void dropModalMenus();
+    void clearPaused();
 
     // True while any script layer set exists (title / gallery / menus ...).
     bool hasLayers() const;
