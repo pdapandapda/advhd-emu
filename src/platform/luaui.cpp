@@ -114,7 +114,7 @@ struct Layer {
     bool isText = false;
     std::string text;
     std::string fontName;
-    int fontSize = 32;
+    int fontSize = 20; // engine default text size when the script sets none
     bool textStyled = false; // font/size/colours configured by the Lua suite
     float textColor[4] = {1, 1, 1, 1};
     float textEdge[4] = {0, 0, 0, 1};
@@ -1275,7 +1275,7 @@ static int ll_getLastTextPos(lua_State *L)
     parseSetKey(L, 2, s, l);
     float x = l ? l->x : 0, y = l ? l->y : 0;
     if (l && l->isText && !l->text.empty()) {
-        int px = l->fontSize > 0 ? l->fontSize : 32;
+        int px = l->fontSize > 0 ? l->fontSize : 20;
         int wrapW = l->w >= 32.f ? (int)l->w : 1800;
         std::string last = l->text;
         size_t nl = last.find_last_of('\n');
@@ -2005,21 +2005,45 @@ static int ll_effectText(lua_State *L)
 static int ll_setText(lua_State *L)
 {
     // setText(setName, key, text, fontName, size, frame, a7, a8, color, edgeColor, scale, a12, a13)
+    // Many scripts call setText(set, key, text) on already styled layers (save
+    // page summaries, dates, toolbar labels) omitting font/size/colour.  Those
+    // optional arguments must keep the existing style (from fi_add() or an
+    // earlier setText) instead of resetting to a hard-coded 32 px / white.
     LayerSet *s; Layer *l;
     parseSetKey(L, 2, s, l);
     if (!l) return 0;
     l->text = optStr(L, 4);
-    l->fontName = optStr(L, 5);
-    l->fontSize = optInt(L, 6, 32);
-    l->textFrame = optInt(L, 7, 0);
-    l->textStyled = true;
+    if (!lua_isnoneornil(L, 5)) {
+        l->fontName = optStr(L, 5);
+        l->textStyled = true;
+    }
+    if (!lua_isnoneornil(L, 6)) {
+        int sz = optInt(L, 6, 0);
+        if (sz > 0) { l->fontSize = sz; l->textStyled = true; }
+    }
+    if (!lua_isnoneornil(L, 7)) l->textFrame = optInt(L, 7, l->textFrame);
+    if (l->fontSize <= 0) l->fontSize = 20;
+    auto packColor = [](const float c[4]) -> uint32_t {
+        auto b = [](float v) -> uint32_t {
+            int x = (int)std::lround(std::max(0.f, std::min(1.f, v)) * 255.f);
+            return (uint32_t)x;
+        };
+        return (b(c[0]) << 24) | (b(c[1]) << 16) | (b(c[2]) << 8) | b(c[3]);
+    };
     // script signature: (setName, key, text, fontName, size, frame, a7, a8, color, edgeColor, scale, a12, a13)
-    auto getColor = [&](int idx, uint32_t def, float out[4]) -> uint32_t {
-        if (lua_isnoneornil(L, idx)) { out[0] = out[1] = out[2] = out[3] = 1.f; return def; }
+    auto getColor = [&](int idx, float out[4]) {
         if (lua_istable(L, idx)) {
             // possibly color table {normal=.., normalEdge=..} or {r,g,b,a}
             lua_getfield(L, idx, "normal");
-            if (lua_isnumber(L, -1)) { uint32_t c = (uint32_t)lua_tointeger(L, -1); lua_pop(L, 1); return c; }
+            if (lua_isnumber(L, -1)) {
+                uint32_t c = (uint32_t)lua_tointeger(L, -1);
+                lua_pop(L, 1);
+                out[0] = ((c >> 24) & 0xFF) / 255.f;
+                out[1] = ((c >> 16) & 0xFF) / 255.f;
+                out[2] = ((c >> 8) & 0xFF) / 255.f;
+                out[3] = (c & 0xFF) / 255.f;
+                return;
+            }
             lua_pop(L, 1);
             lua_rawgeti(L, idx, 1);
             if (lua_isnumber(L, -1)) {
@@ -2028,39 +2052,45 @@ static int ll_setText(lua_State *L)
                 lua_rawgeti(L, idx, 3); out[2] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
                 lua_rawgeti(L, idx, 4); out[3] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
             } else lua_pop(L, 1);
-            return def;
+            return;
         }
+        if (!lua_isnumber(L, idx)) return;
         double v = lua_tonumber(L, idx);
-        if (v > 1.5) return (uint32_t)(long long)v;
-        out[0] = out[1] = out[2] = (float)v;
-        out[3] = 1.f;
-        return def;
+        if (v > 1.5) {
+            uint32_t c = (uint32_t)(long long)v;
+            out[0] = ((c >> 24) & 0xFF) / 255.f;
+            out[1] = ((c >> 16) & 0xFF) / 255.f;
+            out[2] = ((c >> 8) & 0xFF) / 255.f;
+            out[3] = (c & 0xFF) / 255.f;
+        } else {
+            out[0] = out[1] = out[2] = (float)v;
+            out[3] = 1.f;
+        }
     };
-    uint32_t c1 = getColor(9, 0xFFFFFFFF, l->textColor);
-    if (lua_isnumber(L, 9) && lua_tointeger(L, 9) > 1) {
-        uint32_t c = (uint32_t)lua_tointeger(L, 9);
-        // script color literals are 0xRRGGBBAA
-        l->textColor[0] = ((c >> 24) & 0xFF) / 255.f;
-        l->textColor[1] = ((c >> 16) & 0xFF) / 255.f;
-        l->textColor[2] = ((c >> 8) & 0xFF) / 255.f;
-        l->textColor[3] = (c & 0xFF) / 255.f;
+    if (!lua_isnoneornil(L, 9)) {
+        getColor(9, l->textColor);
+        l->textARGB = packColor(l->textColor);
+        l->textHasColor = true;
+        l->textStyled = true;
     }
-    l->textHasColor = lua_isnumber(L, 9) || lua_istable(L, 9);
-    l->textARGB = c1;
-    if (lua_isnumber(L, 10)) {
-        long long v = lua_tointeger(L, 10);
-        if (v > 1) {
-            l->edgeARGB = (uint32_t)v;
+    if (!lua_isnoneornil(L, 10)) {
+        if (lua_isnumber(L, 10) && lua_tointeger(L, 10) > 1) {
+            l->edgeARGB = (uint32_t)lua_tointeger(L, 10);
             l->textEdge[0] = ((l->edgeARGB >> 24) & 0xFF) / 255.f;
             l->textEdge[1] = ((l->edgeARGB >> 16) & 0xFF) / 255.f;
             l->textEdge[2] = ((l->edgeARGB >> 8) & 0xFF) / 255.f;
             l->textEdge[3] = (l->edgeARGB & 0xFF) / 255.f;
         } else {
             l->edgeARGB = 0x000000FF;
+            l->textEdge[0] = l->textEdge[1] = l->textEdge[2] = 0.f;
+            l->textEdge[3] = 1.f;
         }
+        l->textStyled = true;
     }
-    double sc = optNum(L, 11, 1.0);
-    if (sc > 0) l->textScale = (float)sc;
+    if (!lua_isnoneornil(L, 11)) {
+        double sc = lua_tonumber(L, 11);
+        if (sc > 0) l->textScale = (float)sc;
+    }
     return 0;
 }
 static int ll_clearText(lua_State *L)
@@ -2516,7 +2546,7 @@ std::vector<LuaUIImpl::LogRow> LuaUIImpl::logRows(Layer *l)
 {
     std::vector<LogRow> rows;
     if (!l) return rows;
-    int px = l->fontSize > 0 ? l->fontSize : 32;
+    int px = l->fontSize > 0 ? l->fontSize : 20;
     int wrapW = l->w >= 32.f ? (int)std::max(1.f, l->w - l->textMarginL - l->textMarginR) : 1800;
     int gap = (int)(l->textMargin * px);
     float y = l->y + l->textMarginT + (float)l->logStart;
@@ -2541,7 +2571,7 @@ int LuaUIImpl::logContentHeight(Layer *l)
 void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, float scy)
 {
     if (!l || logLines.empty()) return;
-    int px = l->fontSize > 0 ? l->fontSize : 32;
+    int px = l->fontSize > 0 ? l->fontSize : 20;
     int wrapW = l->w >= 32.f ? (int)std::max(1.f, l->w - l->textMarginL - l->textMarginR) : 1800;
     int gap = (int)(l->textMargin * px);
     uint32_t argb = l->textARGB;
@@ -2614,7 +2644,7 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     }
     if (l->text.empty()) return;
     uint32_t argb = l->textARGB;
-    int px = l->fontSize > 0 ? l->fontSize : 32;
+    int px = l->fontSize > 0 ? l->fontSize : 20;
     // Lua text layers carry inner margins (marginL/T/R/B): text is laid out in
     // the box inset by those margins, and wraps at the reduced width.
     int wrapW = l->w >= 32.f ? (int)std::max(1.f, l->w - l->textMarginL - l->textMarginR) : 1800;
