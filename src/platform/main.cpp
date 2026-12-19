@@ -3719,12 +3719,16 @@ void Host::renderScene()
         int w = (int)lround(tx->w * L->sx);
         int h = (int)lround(tx->h * L->sy);
         // Scene coordinate convention follows the engine generation declared
-        // by the game's script suite (getGameEngineVersion()):
-        //  - AdvHD 1.x (< 2.0): (x, y) is an offset from the canvas centre
-        //    (scale/zoom around the centre; e.g. Yukan/SLEEPLESS/GD).
-        //  - AdvHD2 (>= 2.0): the layer's top-left corner is placed at (x, y)
-        //    on the internal canvas (e.g. Ryu no Sakura).
-        int pivot = engineVersion_ >= 200.0 ? 0 : 1;
+        // by the game's script suite (getGameEngineVersion()).  Suites report
+        // either an integer-style version (110, 200, 210) or a float one
+        // (1.96, 1.99), so normalise both to the 110/200 scale first.
+        //  - Old AdvHD (< 1.99, e.g. Yukan 1.10 / GD 1.96): (x, y) is an
+        //    offset from the canvas centre.
+        //  - AdvHD 1.99+ / AdvHD2 (Aphrodisiac 1.99, SLEEPLESS 2.00, Ryu 2.10):
+        //    the layer's top-left corner is placed at (x, y) on the internal
+        //    canvas.
+        double verNorm = engineVersion_ <= 10.0 ? engineVersion_ * 100.0 : engineVersion_;
+        int pivot = verNorm >= 199.0 ? 0 : 1;
         drawTextureRect(tx->t, (int)lround(L->x), (int)lround(L->y), w, h, pivot, L->alpha, L->rot,
                         L->p[0], L->p[1], L->p[2]);
     }
