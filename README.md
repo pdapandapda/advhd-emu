@@ -209,6 +209,12 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/advhd-emu \
 - `exists()`/`read()` 直接按成员名返回补丁字节，不检查 `ResKind` 分派前缀；因此补丁可以新增原本
   归档中不存在的文件（例如额外的 Lua 脚本），也可以覆盖已有文件。补丁目录不存在时 `patchFiles_` 为空，
   所有读取路径与未加补丁前完全一致。`listMembers()` 仍只列举归档成员（画廊/列表枚举不包含补丁新增文件）。
+- **字形替换表 `patch/charsub.txt`**：部分基于 CP932 引擎的汉化补丁无法直接把简体字写进脚本/UI 文本，
+  而是把简体字替换成 CP932 可编码的罕见汉字（如 龜/鶺/凜/狢），再由运行时的字符替换把字形映射回简体
+  （Aphrodisiac 的 AdvHD_chs.exe 即如此）。在补丁目录放 `charsub.txt` 即可复现该行为：UTF-8 文本，
+  忽略空行和 `#` 注释，第一条有效行为源字符、第二条为目标字符（两条等长、按码点一一对应）。
+  加载日志打印 `char substitution: N mappings`；替换在 LuaUI 文本渲染入口（`renderTextTexture*` 调
+  `ResourceManager::applyCharSub()`）统一执行，因此剧本、选项、名字、回想与存档摘要等所有显示文本都会生效。
 
 ### ARC 归档与资源分派（`core/arc.cpp`）
 - 头 `u32 count, u32 indexSize`，条目 `u32 size, u32 relOffset, UTF-16LE 名称(00 00 结尾)`，

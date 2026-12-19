@@ -79,6 +79,14 @@ public:
     // All member names of an archive (lowercase), empty when the archive is missing.
     std::vector<std::string> listMembers(const std::string &arcBaseLower) const;
 
+    // Optional per-patch character substitution map loaded from
+    // <patch>/charsub.txt: two UTF-8 lines holding equal-length strings
+    // (source characters / target characters, 1:1 per codepoint).  Chinese
+    // patches for CP932 engines encode simplified characters as rare kanji
+    // and normally remap them at draw time; this reproduces that mapping.
+    bool hasCharSub() const { return !charSub_.empty(); }
+    std::string applyCharSub(const std::string &utf8) const;
+
     const std::string &gameDir() const { return gameDir_; }
     const std::vector<std::string> &archiveNames() const { return archiveNames_; }
 
@@ -91,6 +99,7 @@ private:
     // patch overlay: normalized member name -> full path on disk
     std::unordered_map<std::string, std::string> patchFiles_;
     std::vector<std::string> patchDirs_;
+    std::unordered_map<uint32_t, uint32_t> charSub_;
 
     const ArcArchive *archive(const std::string &baseLower) const;
     void buildOrder(const std::string &lname, ResKind kind, std::vector<const ArcArchive *> &out) const;

@@ -196,6 +196,55 @@ void ResourceManager::addPatchDir(const std::string &dir)
     }
     logf("arc", "patch dir %s: %zu files%s", canon.c_str(), added,
          patchDirs_.size() > 1 ? " (highest priority)" : "");
+
+    // Optional character substitution map shipped with the patch.
+    std::vector<uint8_t> raw;
+    if (readPatchFile("charsub.txt", raw) && !raw.empty()) {
+        std::string txt((const char *)raw.data(), raw.size());
+        std::vector<std::string> lines;
+        size_t pos = 0;
+        while (pos <= txt.size()) {
+            size_t nl = txt.find('\n', pos);
+            std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty() && line[0] != '#') lines.push_back(line);
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (lines.size() >= 2) {
+            auto toCps = [](const std::string &u) {
+                std::vector<uint32_t> v;
+                for (size_t i = 0; i < u.size();) v.push_back(nextUtf8(u, i));
+                return v;
+            };
+            auto src = toCps(lines[0]), dst = toCps(lines[1]);
+            if (src.size() == dst.size()) {
+                size_t n = 0;
+                for (size_t i = 0; i < src.size(); ++i) {
+                    if (src[i] != dst[i]) { charSub_[src[i]] = dst[i]; ++n; }
+                }
+                logf("arc", "char substitution: %zu mappings from %s/charsub.txt", n, canon.c_str());
+            } else {
+                logf("arc", "charsub.txt in %s ignored: %zu source chars vs %zu target chars",
+                     canon.c_str(), src.size(), dst.size());
+            }
+        }
+    }
+}
+
+std::string ResourceManager::applyCharSub(const std::string &utf8) const
+{
+    if (charSub_.empty() || utf8.empty()) return utf8;
+    std::string out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size();) {
+        size_t start = i;
+        uint32_t cp = nextUtf8(utf8, i);
+        auto it = charSub_.find(cp);
+        if (it != charSub_.end()) appendUtf8(out, it->second);
+        else out.append(utf8, start, i - start);
+    }
+    return out;
 }
 
 bool ResourceManager::readPatchFile(const std::string &name, std::vector<uint8_t> &out) const

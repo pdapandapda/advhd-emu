@@ -2327,7 +2327,7 @@ static std::string cleanTextForRender(const std::string &raw)
 
 SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32_t rgba, int wrapW)
 {
-    std::string clean = cleanTextForRender(raw);
+    std::string clean = cleanTextForRender(res ? res->applyCharSub(raw) : raw);
     if (clean.empty()) return nullptr;
     int pxR = std::max(6, (int)std::lround(px * renderScale));
     TTF_Font *f = getFont(pxR);
@@ -2412,7 +2412,7 @@ static SDL_Surface *renderOutlineSurface(TTF_Font *f, const std::string &clean, 
 
 SDL_Texture *LuaUIImpl::renderTextTextureOutlined(const std::string &raw, int px, uint32_t rgba, int wrapW, int outline)
 {
-    std::string clean = cleanTextForRender(raw);
+    std::string clean = cleanTextForRender(res ? res->applyCharSub(raw) : raw);
     if (clean.empty()) return nullptr;
     int pxR = std::max(6, (int)std::lround(px * renderScale));
     TTF_Font *f = getFont(pxR);
@@ -2496,7 +2496,7 @@ static void blurSurfaceRGBA32(SDL_Surface *s, int radius)
 
 SDL_Texture *LuaUIImpl::renderTextTextureBlurred(const std::string &raw, int px, uint32_t rgba, int wrapW, int outline, int blur)
 {
-    std::string clean = cleanTextForRender(raw);
+    std::string clean = cleanTextForRender(res ? res->applyCharSub(raw) : raw);
     if (clean.empty()) return nullptr;
     int pxR = std::max(6, (int)std::lround(px * renderScale));
     TTF_Font *f = getFont(pxR);
