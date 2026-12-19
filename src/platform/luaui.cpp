@@ -2683,14 +2683,15 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     // extra fixed shift: older builds subtracted 32px, which pushed the label
     // onto the top edge for games whose select bar has a different height.)
     if (lowerAscii(l->key).rfind("seltxt", 0) == 0 && l->w > 0.f && l->h > 0.f) {
-        // Old AdvHD (engine < 1.99, e.g. Yukan 1.10) positions the select
-        // label layer at (barY + 32) with the full bar height; the native
-        // text is centred on the bar, which means the layer box has a 32px
-        // extra top offset that must be removed.  Newer AdvHD (>= 1.99, e.g.
-        // Aphrodisiac) positions the box inside the bar already, so centre
+        // Only the oldest UI layout (AdvHD 1.x, e.g. Yukan 110.0) positions
+        // the select label layer at (barY + 32) with the full bar height; the
+        // native text is centred on the bar, so that 32px extra top offset
+        // must be removed.  Later engine builds (Great Deceiver 1.96,
+        // Aphrodisiac 1.99, SLEEPLESS 2.00, Ryu 2.10) already place the text
+        // box on the bar (e.g. GD SelTxt y=barY, h=77 == SelWnd h), so centre
         // directly in the layer box.
         double verNorm = engineVersion <= 10.0 ? engineVersion * 100.0 : engineVersion;
-        float offY = (verNorm >= 199.0 || verNorm <= 0.0) ? 0.f : -32.f * scy;
+        float offY = (verNorm > 0.0 && verNorm < 150.0) ? -32.f * scy : 0.f;
         dst.x = (int)(ox + (l->w * scx - dst.w) * 0.5f);
         dst.y = (int)(oy + offY + (l->h * scy - dst.h) * 0.5f);
     }
@@ -5975,7 +5976,7 @@ void LuaUI::dropModalMenus()
         "g_MenuDialog = nil; g_confirmDialog = 0; g_SavedDataUpdateWeight = nil; "
         "if cclass and cclass.lua_Layers then "
         "  local L = cclass.lua_Layers.create(cclass.lua_Layers); "
-        "  L:remove('configBase'); L:remove('dialog'); "
+        "  L:remove('configBase'); L:remove('dialog'); L:remove('titleMenu'); "
         "end";
     if (luaL_dostring(d_->L, chunk) != LUA_OK) {
         const char *m = lua_tostring(d_->L, -1);
