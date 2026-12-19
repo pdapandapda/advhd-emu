@@ -115,11 +115,13 @@ struct Layer {
     std::string text;
     std::string fontName;
     int fontSize = 32;
+    bool textStyled = false; // font/size/colours configured by the Lua suite
     float textColor[4] = {1, 1, 1, 1};
     float textEdge[4] = {0, 0, 0, 1};
     float textScale = 1.f;
     int textFrame = 0;
-    float textMargin = 0.f;
+    float textMargin = 0.f; // line margin (fraction of font size, extra spacing between lines)
+    float textMarginL = 0.f, textMarginT = 0.f, textMarginR = 0.f, textMarginB = 0.f;
     // Internal text colors use the script's RGBA packing (0xRRGGBBAA).
     uint32_t textARGB = 0xFFFFFFFF, edgeARGB = 0x000000FF;
     bool textHasColor = false;
@@ -920,7 +922,31 @@ static int ll_insertTextLayer(lua_State *L)
     l->y = 0;
     l->w = (float)optNum(L, 4, 0);
     l->h = (float)optNum(L, 5, 0);
-    l->textMargin = (float)optNum(L, 9, 0); // line margin
+    // insertTextLayer(setName, key, w, h, marginL, marginT, marginR, marginB, lineMargin, flag)
+    l->textMarginL = (float)optNum(L, 6, 0);
+    l->textMarginT = (float)optNum(L, 7, 0);
+    l->textMarginR = (float)optNum(L, 8, 0);
+    l->textMarginB = (float)optNum(L, 9, 0);
+    l->textMargin = (float)optNum(L, 10, 0); // line margin
+    auto fiIt = G->fontInfo.find(std::string(setName) + "/" + key);
+    if (fiIt != G->fontInfo.end()) {
+        const FontInfo &fi = fiIt->second;
+        l->fontName = fi.name;
+        if (fi.size > 0) l->fontSize = fi.size;
+        l->textFrame = fi.frame;
+        l->textARGB = fi.color;
+        l->edgeARGB = fi.edge;
+        l->textColor[0] = ((fi.color >> 24) & 0xFF) / 255.f;
+        l->textColor[1] = ((fi.color >> 16) & 0xFF) / 255.f;
+        l->textColor[2] = ((fi.color >> 8) & 0xFF) / 255.f;
+        l->textColor[3] = (fi.color & 0xFF) / 255.f;
+        l->textEdge[0] = ((fi.edge >> 24) & 0xFF) / 255.f;
+        l->textEdge[1] = ((fi.edge >> 16) & 0xFF) / 255.f;
+        l->textEdge[2] = ((fi.edge >> 8) & 0xFF) / 255.f;
+        l->textEdge[3] = (fi.edge & 0xFF) / 255.f;
+        l->textHasColor = true;
+        l->textStyled = true;
+    }
     l->visible = true;
     lua_pushboolean(L, 1);
     return 1;
@@ -1077,6 +1103,10 @@ static int ll_insertLogLayer(lua_State *L)
     l->y = 0;
     l->w = (float)optNum(L, 4, 0);
     l->h = (float)optNum(L, 5, 0);
+    l->textMarginL = (float)optNum(L, 6, 0);
+    l->textMarginT = (float)optNum(L, 7, 0);
+    l->textMarginR = (float)optNum(L, 8, 0);
+    l->textMarginB = (float)optNum(L, 9, 0);
     l->fontSize = 28;
     l->textARGB = 0xFFFFFFFF;
     l->textHasColor = true;
@@ -1982,6 +2012,7 @@ static int ll_setText(lua_State *L)
     l->fontName = optStr(L, 5);
     l->fontSize = optInt(L, 6, 32);
     l->textFrame = optInt(L, 7, 0);
+    l->textStyled = true;
     // script signature: (setName, key, text, fontName, size, frame, a7, a8, color, edgeColor, scale, a12, a13)
     auto getColor = [&](int idx, uint32_t def, float out[4]) -> uint32_t {
         if (lua_isnoneornil(L, idx)) { out[0] = out[1] = out[2] = out[3] = 1.f; return def; }
@@ -2486,13 +2517,13 @@ std::vector<LuaUIImpl::LogRow> LuaUIImpl::logRows(Layer *l)
     std::vector<LogRow> rows;
     if (!l) return rows;
     int px = l->fontSize > 0 ? l->fontSize : 32;
-    int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+    int wrapW = l->w >= 32.f ? (int)std::max(1.f, l->w - l->textMarginL - l->textMarginR) : 1800;
     int gap = (int)(l->textMargin * px);
-    float y = l->y + (float)l->logStart;
+    float y = l->y + l->textMarginT + (float)l->logStart;
     for (size_t i = 0; i < logLines.size(); ++i) {
         if (logLines[i].empty()) continue;
         int h = logLineHeight(logLines[i], px, wrapW);
-        rows.push_back(LogRow{(int)i, l->x, y, l->w, (float)h});
+        rows.push_back(LogRow{(int)i, l->x + l->textMarginL, y, l->w - l->textMarginL - l->textMarginR, (float)h});
         y += (float)h + (float)gap;
     }
     return rows;
@@ -2503,7 +2534,7 @@ int LuaUIImpl::logContentHeight(Layer *l)
     if (!l) return 0;
     auto rows = logRows(l);
     if (rows.empty()) return 0;
-    float top = l->y + (float)l->logStart;
+    float top = l->y + l->textMarginT + (float)l->logStart;
     return (int)(rows.back().y + rows.back().h - top);
 }
 
@@ -2511,7 +2542,7 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
 {
     if (!l || logLines.empty()) return;
     int px = l->fontSize > 0 ? l->fontSize : 32;
-    int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+    int wrapW = l->w >= 32.f ? (int)std::max(1.f, l->w - l->textMarginL - l->textMarginR) : 1800;
     int gap = (int)(l->textMargin * px);
     uint32_t argb = l->textARGB;
     int out = std::max(1, std::min(3, px / 16));
@@ -2520,7 +2551,8 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
     SDL_RenderGetClipRect(ren, &oldClip);
     SDL_Rect clip{(int)ox, (int)oy, (int)(l->w * scx), (int)(l->h * scy)};
     SDL_RenderSetClipRect(ren, &clip);
-    float y = oy + (float)l->logStart;
+    float y = oy + l->textMarginT * scy + (float)l->logStart;
+    float textX = ox + l->textMarginL * scx;
     Uint8 a = (Uint8)std::max(0.f, std::min(255.f, l->color.a * alpha * 255.f));
     float bottom = oy + l->h;
     for (size_t i = 0; i < logLines.size(); ++i) {
@@ -2538,7 +2570,7 @@ void LuaUIImpl::drawLog(Layer *l, float ox, float oy, float alpha, float scx, fl
                 int tw = 0, th = 0;
                 SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
                 SDL_Rect dst;
-                dst.x = (int)ox;
+                dst.x = (int)textX;
                 dst.y = (int)y;
                 dst.w = (int)(tw * l->textScale * scx);
                 dst.h = (int)(th * l->textScale * scy);
@@ -2583,7 +2615,9 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     if (l->text.empty()) return;
     uint32_t argb = l->textARGB;
     int px = l->fontSize > 0 ? l->fontSize : 32;
-    int wrapW = l->w >= 32.f ? (int)l->w : 1800;
+    // Lua text layers carry inner margins (marginL/T/R/B): text is laid out in
+    // the box inset by those margins, and wraps at the reduced width.
+    int wrapW = l->w >= 32.f ? (int)std::max(1.f, l->w - l->textMarginL - l->textMarginR) : 1800;
     int blur = l->blurCount > 0 ? l->blurCount : 0;
     std::string key = l->key + "|" + l->text + "|" + std::to_string(l->fontSize) + "|" + std::to_string(argb) + "|" + std::to_string(l->edgeARGB) + "|" + l->fontName + "|" + std::to_string(wrapW) + "|B" + std::to_string(blur);
     SDL_Texture *t = nullptr;
@@ -2598,8 +2632,8 @@ void LuaUIImpl::drawText(Layer *l, float ox, float oy, float alpha, float scx, f
     int tw = 0, th = 0;
     SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
     SDL_Rect dst;
-    dst.x = (int)ox;
-    dst.y = (int)oy;
+    dst.x = (int)(ox + l->textMarginL * scx);
+    dst.y = (int)(oy + l->textMarginT * scy);
     dst.w = (int)(tw * l->textScale * scx);
     dst.h = (int)(th * l->textScale * scy);
     // Select-window labels (SelTxtNNN, created via insertTextLayer by
@@ -3288,6 +3322,7 @@ static int fi_add(lua_State *L)
     if (l) {
         l->fontName = fi.name;
         if (fi.size > 0) l->fontSize = fi.size;
+        l->textStyled = true;
         l->textFrame = fi.frame;
         l->textARGB = fi.color;
         l->edgeARGB = fi.edge;
@@ -5679,12 +5714,15 @@ void LuaUI::setMessageText(const std::string &name, const std::string &body)
     if (!s) return;
     Layer *txt = d_->findLayer(s, "Txt01");
     if (txt && txt->isText) {
-        // Keep the fill/edge colours the script configured through
-        // changeColor()/fi_add(); newer suites (e.g. Ryu) use dark body text
-        // with a white edge, so forcing white here turned the whole message
-        // white.  Only fall back to white when the layer was never styled.
+        // Keep the font, size and fill/edge colours the script configured
+        // through fi_add()/setText()/changeColor().  Overwriting the size with
+        // a fixed 32 px made the text far larger than the Lua layout (usually
+        // 18-24 px), which also broke the script's line wrapping (extra lines).
+        // Only fall back to defaults when the layer was never styled.
         txt->text = body;
-        txt->fontSize = 32;
+        // Scripts that never call fi_add()/setText() for the message layers
+        // (e.g. Torano) rely on the engine's default text format: 20 px.
+        if (!txt->textStyled || txt->fontSize <= 0) txt->fontSize = 20;
         if (!txt->textHasColor) {
             txt->textARGB = 0xFFFFFFFF;
             txt->textColor[0] = txt->textColor[1] = txt->textColor[2] = txt->textColor[3] = 1.f;
@@ -5698,13 +5736,12 @@ void LuaUI::setMessageText(const std::string &name, const std::string &body)
         // to toggle it with the presence of a speaker name.
         nm->visible = !name.empty();
         nm->text = name;
-        nm->fontSize = 38;
+        if (!nm->textStyled || nm->fontSize <= 0) nm->fontSize = 20;
         if (!nm->textHasColor) {
             nm->textARGB = 0xFFE4AAFF;
             nm->textColor[0] = 1.f; nm->textColor[1] = 228.f / 255.f; nm->textColor[2] = 170.f / 255.f; nm->textColor[3] = 1.f;
         }
         if (nm->textScale <= 0.f || nm->textScale > 4.f) nm->textScale = 1.f;
-        if (nm->w >= 32.f && nm->w < 400.f) nm->w = 700.f;
     }
 }
 
