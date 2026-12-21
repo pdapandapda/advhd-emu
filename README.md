@@ -1,12 +1,12 @@
 # advhd-emu — AdvHD（WillPlus）`.arc` 游戏兼容运行时 / 模拟器
 
-一个用 C++17 + SDL2 编写的原生 Linux 桌面运行时，可直接加载 AdvHD 引擎（WillPlus 系）的
+一个用 C++17 + SDL3 编写的原生 Linux 桌面运行时，可直接加载 AdvHD 引擎（WillPlus 系）的
 `.arc` 游戏资源并执行其中的 WS2 字节码剧本，不需要原版 `AdvHD.exe`。
 
 设计参考了 [DarthFly/advhd_ws2_tools](https://github.com/DarthFly/advhd_ws2_tools)（WS2 指令格式）、
 [GalRev](https://github.com/Madao-1639/GalRev) 的 AdvHD 逆向文档（ARC/PNA/VM/归档分派）、
 以及 artemis-compat 的「core + platform host」分层思路：`src/core` 是与平台无关的
-引擎核心（归档、解码器、虚拟机），`src/platform` 是 SDL2 宿主（窗口、渲染、字体、音频、输入、界面）。
+引擎核心（归档、解码器、虚拟机），`src/platform` 是 SDL3 宿主（窗口、渲染、字体、音频、输入、界面）。
 
 系统界面（标题菜单、Config、Gallery、读档/存档、回想、确认框、消息窗口与底部悬停工具栏等）
 不是用 C++ 硬编码的：模拟器内嵌 Lua 5.3.6，直接加载并执行游戏自带的界面脚本
@@ -32,16 +32,17 @@ advhd-emu/
 │   │   └── vm.h/.cpp      WS2 虚拟机 + 图层/消息/选项/计时器/标题状态机
 │   └── platform/
 │       ├── config.h/.cpp  设置与存档槽元数据（config.txt、saves/、slot 列表）
-│       ├── movie.h/.cpp   影片解码与播放（FFmpeg 解码 + SDL_mixer Mix_HookMusic 输出）
+│       ├── movie.h/.cpp   影片解码与播放（FFmpeg 解码 + 内置混音器 Mix_HookMusic 输出）
 │       ├── luaui.h/.cpp   内嵌 Lua UI 运行时：加载游戏界面脚本 + 引擎原生 API + 图层渲染/输入
-│       └── main.cpp       SDL2 宿主：渲染、文字排版、音频、输入、CLI，以及到 Lua/VM 的桥接
+│       └── main.cpp       SDL3 宿主：渲染、文字排版、音频、输入、CLI，以及到 Lua/VM 的桥接
 ├── third_party/lua-5.3.6/ 内嵌 Lua 5.3.6 源码（MIT）
 └── build/                 编译产物（advhd-emu）
 ```
 
 ## 构建
 
-依赖：CMake ≥ 3.16、g++/gcc（C++17 / C99）、`sdl2`、`SDL2_image`、`SDL2_mixer`（含 OGG 解码）、`SDL2_ttf`、
+依赖：CMake ≥ 3.16、g++/gcc（C++17 / C99）、`sdl3`、`sdl3-image`、`sdl3-ttf`、`vorbisfile`（OGG 解码，内置混音器）、
+
 FFmpeg 开发库（`libavformat`、`libavcodec`、`libavutil`、`libswscale`、`libswresample`，经 pkg-config 查找），
 以及任意一款系统中文字体（如 Noto Sans CJK / 文泉驿）。
 
@@ -59,7 +60,7 @@ cmake --build build -j8
 
 窗口大小默认 1280x720（逻辑分辨率 1920x1080，可自由缩放）。
 
-显示后端：当检测到 `WAYLAND_DISPLAY` 时优先用 SDL2 原生 **Wayland** 驱动创建窗口；
+显示后端：当检测到 `WAYLAND_DISPLAY` 时优先用 SDL3 原生 **Wayland** 驱动创建窗口；
 没有 Wayland 时回退 X11/XWayland。也可用环境变量 `SDL_VIDEODRIVER=wayland|x11` 强制指定。
 渲染器默认 `auto`，按 **OpenGL ES 3 → OpenGL ES 2 → OpenGL ES → OpenGL → software** 的优先级
 依次尝试（本机/驱动支持 OpenGL ES 3 时优先请求 ES 3.0 上下文，否则回退 ES 2；GLES/OpenGL 均为
@@ -100,7 +101,7 @@ GPU 加速，最后才回退软件渲染）。可用 `--renderer auto|opengles3|
 - **影片（PlayMovie / ED.DAT）**：剧本中的 `PlayMovie` 会把控制权交给宿主，全屏播放对应的 `.dat` 影片
   （本作为 `ED.DAT`：ASF 容器、WMV3 1920×1080 30fps + WMAPro 48kHz 立体声，4 分 12.6 秒，单文件拼接多结局）。
   视频由 FFmpeg 解码为 RGBA 流式纹理按比例居中渲染，音频重采样为 S16 后经 `Mix_HookMusic` 写入现有
-  SDL_mixer 输出设备（与 BGM/SE 共用设备，音量跟随 Config 的 BGM 音量）；播放中自动停掉 BGM/语音/音效。
+  内置混音器输出设备（与 BGM/SE 共用设备，音量跟随 Config 的 BGM 音量）；播放中自动停掉 BGM/语音/音效。
   播放结束、点击/按键跳过或出错时回到 VM 继续执行 `NextFile` 等后续指令（本作各结局脚本播完后返回标题）。
 - **数据目录**：默认 `$XDG_DATA_HOME/advhd-emu/<游戏目录名>`（未设置时为 `~/.local/share/advhd-emu/<游戏目录名>`），
   可用 `--data-dir` 覆盖。目录下包含 `config.txt` 与 `saves/`（`slot_XX.sav` + `slot_XX.png`、`resume.sav` + `resume.png`）。
@@ -124,7 +125,7 @@ GPU 加速，最后才回退软件渲染）。可用 `--renderer auto|opengles3|
     父子层与层级顺序、`initSubLayer/setSubLayerVisible/setSubLayerParam/getSubLayerParam`、
     `setSubLayerHitTest/getCursorPos`、快照、`startTransition` 淡入淡出、`setEffect/startEffect` 基于毫秒时长的
     POS/COLOR/SCALE 补间、文字层 TTF 渲染（中文、自动换行、阴影）、历史回想层（`insertLogLayer` 等）。
-  - `cclass.lua_Registry`（设置读写）、`lua_Sounds`（BGM/系统音效转发到 SDL_mixer）、`lua_AutoCursor`、
+  - `cclass.lua_Registry`（设置读写）、`lua_Sounds`（BGM/系统音效转发到内置混音器）、`lua_AutoCursor`、
     `lua_MeasureTime`、`CLegacyFontInfo`、`lua_DataSort`（存档排序/删除标记）、`lua_SplitPath` 等。
   - 27 个 `cfunc`：共享变量/标志/字符串、`Request`（暂停/恢复/存读档/返回标题/退出/更新设置）、
     存档槽查询与缩略图/日期/摘要（对应宿主 `saves/slot_XX`、`resume`）。
@@ -268,7 +269,7 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/advhd-emu \
 - `MoviePlayer` 基于 FFmpeg 库：`avformat_open_input` 打开、`av_read_frame` 解复用，
   视频 `avcodec_send_packet/receive_frame` 解码后由 `libswscale` 转 RGBA 存入帧队列（带帧缓冲复用池），
   按 `clock_` 到点切换当前帧；音频由 `libswresample` 重采样为混音器格式（44100Hz S16），
-  用互斥锁保护的环形缓冲 + `Mix_HookMusic` 回调喂给 SDL_mixer，缓冲超过 4 秒时丢弃最旧数据以保持音画同步。
+  用互斥锁保护的环形缓冲 + `Mix_HookMusic` 回调喂给内置混音器，缓冲超过 4 秒时丢弃最旧数据以保持音画同步。
 - `update(dt, volume)` 推进播放时钟、按需解码（保留至少 2 帧视频与 0.25 秒音频余量），
   到达流尾后在视频队列排空且音频播完时结束；另有 `clock_ ≥ duration + 0.5s` 的硬截止，防止异常末帧或
   不消费音频的输出设备导致卡死。`--no-audio` 或混音器不可用时走纯视频计时路径。
@@ -289,13 +290,13 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/advhd-emu \
   本模拟器以原生方式实现了标题/菜单/图库等由这些 Lua 脚本承担的逻辑。
 
 ### 宿主（`platform/main.cpp`）
-- 渲染：图层按 `LAYER_ORDER` 顺序居中定位绘制（PNG 经 SDL2_image 从内存解码，纹理缓存带
+- 渲染：图层按 `LAYER_ORDER` 顺序居中定位绘制（PNG 经 SDL3_image 从内存解码，纹理缓存带
   帧引用淘汰以控制内存）；过场遮罩按进度淡出；对话框背景取自 `Sys_Dialog.pna` 中最大图层。
-- 文字：SDL2_ttf 渲染（自动寻找系统中文字体），按 1600px 宽度逐字折行，打字机效果（约 60 字/秒），
+- 文字：SDL3_ttf 渲染（自动寻找系统中文字体），按 1600px 宽度逐字折行，打字机效果（约 60 字/秒），
   名字金色、正文白色并带黑色投影。
 - 标题：从 `SYS_Title.pna` 提取 48 个图层，按原版布局合成 背景 CG + Logo（双帧闪烁）+ 版权 +
   问卷调查按钮 + 6 个主按钮（普通/悬停/按下三态）+ 图库子菜单 4 按钮；标题画面循环播放 `BGM01.OGG`。
-- 音频：SDL_mixer 从内存加载 OGG；BGM 循环播放，语音单通道互斥，SE 按槽位复用通道；音量取自 Config。
+- 音频：内置混音器（`src/platform/audio.cpp`，SDL3 音频流 + libvorbisfile）从内存加载 OGG/WAV；BGM 循环播放，语音单通道互斥，SE 按槽位复用通道；音量取自 Config。
 - 系统界面：Config（5 个滑条 + 全屏开关 + 恢复默认/保存并返回）、Load/Save（存档槽网格、缩略图、
   时间戳、脚本名、说话人摘要）、游戏内菜单（Esc/右键）、Gallery CG/Scene/Music 与全屏 CG 浏览；
   叠层打开时暂停 VM 推进。界面背景从 `sys_config_P1.pna`、`SYS_GalleryBase.pna` 等提取；

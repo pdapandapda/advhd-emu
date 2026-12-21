@@ -1,13 +1,11 @@
 // AdvHD legacy Lua UI runtime: executes the game's own Lua scripts on an
-// embedded Lua 5.3 VM and renders the resulting layer tree with SDL2.
+// embedded Lua 5.3 VM and renders the resulting layer tree with SDL3.
 #include "luaui.h"
 #include "config.h"
 #include "core/pna.h"
 #include "core/util.h"
 #include "core/arc.h"
 
-#include <SDL_image.h>
-#include <SDL_ttf.h>
 #include <iconv.h>
 
 extern "C" {
@@ -411,7 +409,7 @@ struct LuaUIImpl {
         if (!src) return nullptr;
         SDL_Surface *c = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
         if (!c) return nullptr;
-        if (SDL_LockSurface(c) != 0) return c;
+        if (!SDL_LockSurface(c)) return c;
         Uint8 *p = (Uint8 *)c->pixels;
         for (int y = 0; y < c->h; ++y) {
             Uint8 *row = p + (size_t)y * c->pitch;
@@ -442,9 +440,7 @@ struct LuaUIImpl {
         SDL_FreeSurface(surf);
         if (t) {
             SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-            SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
-#endif
+            SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
         }
         return t;
     }
@@ -2247,12 +2243,10 @@ static int ll_getScreenAspect(lua_State *L)
     int w = 1920, h = 1080;
     if (G && G->ren) {
         bool got = false;
-#if SDL_VERSION_ATLEAST(2, 0, 18)
         if (SDL_Window *win = SDL_RenderGetWindow(G->ren)) {
             SDL_GetWindowSize(win, &w, &h);
             got = (w > 0 && h > 0);
         }
-#endif
         if (!got) SDL_GetRendererOutputSize(G->ren, &w, &h);
     }
     if (w < 1) w = 1;
@@ -2346,9 +2340,7 @@ SDL_Texture *LuaUIImpl::renderTextTexture(const std::string &raw, int px, uint32
     SDL_FreeSurface(surf);
     if (t) {
         SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
-#endif
+        SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
     }
     return t;
 }
@@ -2425,9 +2417,7 @@ SDL_Texture *LuaUIImpl::renderTextTextureOutlined(const std::string &raw, int px
     SDL_FreeSurface(surf);
     if (t) {
         SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
-#endif
+        SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
     }
     return t;
 }
@@ -2528,9 +2518,7 @@ SDL_Texture *LuaUIImpl::renderTextTextureBlurred(const std::string &raw, int px,
     SDL_FreeSurface(surf);
     if (t) {
         SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
-#endif
+        SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
     }
     return t;
 }
@@ -2866,7 +2854,7 @@ bool LuaUIImpl::capturePreviewSnapshot()
     SDL_GetRendererOutputSize(ren, &sw, &sh); // active target size when a target is set
     if (sw <= 0 || sh <= 0) return false;
     std::vector<uint8_t> px((size_t)sw * (size_t)sh * 4);
-    if (SDL_RenderReadPixels(ren, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) {
+    if (sdlReadRenderPixels(ren, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) {
         log("preview snapshot read failed: %s", SDL_GetError());
         return false;
     }

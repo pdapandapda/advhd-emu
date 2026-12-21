@@ -2,8 +2,8 @@
 #include "movie.h"
 #include "core/util.h"
 
-#include <SDL.h>
-#include <SDL_mixer.h>
+#include "sdlcompat.h"
+#include "audio.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -119,8 +119,8 @@ bool MoviePlayer::open(const std::string &path, bool audio, std::string &err)
     // ---- audio decoder + SDL_mixer hook -----------------------------------
     if (astream_ >= 0) {
         int mixRate = 0, mixCh = 0;
-        Uint16 mixFmt = 0;
-        bool haveMixer = Mix_QuerySpec(&mixRate, &mixFmt, &mixCh) && mixFmt == AUDIO_S16SYS && mixCh > 0;
+        SDL_AudioFormat mixFmt = SDL_AUDIO_S16LE;
+        bool haveMixer = Mix_QuerySpec(&mixRate, &mixFmt, &mixCh) && mixFmt == SDL_AUDIO_S16LE && mixCh > 0;
         AVStream *as = fmt->streams[astream_];
         const AVCodec *adec = haveMixer ? avcodec_find_decoder(as->codecpar->codec_id) : nullptr;
         if (adec) {

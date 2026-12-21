@@ -1,4 +1,4 @@
-// AdvHD compatibility runtime - SDL2 host (rendering / audio / input / title UI)
+// AdvHD compatibility runtime - SDL3 host (rendering / audio / input / title UI)
 #include "config.h"
 #include "nativesave.h"
 #include "movie.h"
@@ -7,10 +7,8 @@
 #include "core/util.h"
 #include "core/vm.h"
 
-#include <SDL.h>
-#include <SDL_image.h>
-#include <SDL_mixer.h>
-#include <SDL_ttf.h>
+#include "sdlcompat.h"
+#include "audio.h"
 #include <png.h>
 
 #include <algorithm>
@@ -465,6 +463,14 @@ private:
     void toast(const std::string &msg) { toast_ = msg; toastUntil_ = nowSec() + 2.2; }
 };
 
+static const char *glString(unsigned int name)
+{
+    typedef const unsigned char *(*GetStringFn)(unsigned int);
+    GetStringFn fn = (GetStringFn)(void *)SDL_GL_GetProcAddress("glGetString");
+    if (!fn) return nullptr;
+    return (const char *)fn(name);
+}
+
 // ---------------------------------------------------------------------------
 bool Host::init()
 {
@@ -473,24 +479,18 @@ bool Host::init()
     const char *waylandDisp = getenv("WAYLAND_DISPLAY");
     if (!getenv("SDL_VIDEODRIVER") && waylandDisp && *waylandDisp) {
         preferWayland = true;
-        SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland");
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
     }
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         if (preferWayland) {
-            SDL_SetHint(SDL_HINT_VIDEODRIVER, "x11");
-            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0) preferWayland = false;
+            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
+            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) preferWayland = false;
         }
-        if (!preferWayland) {
-            fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        } else {
+        if (preferWayland) {
             fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
             return false;
         }
-    }
-    if (!(IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG)) {
-        fprintf(stderr, "IMG_Init(PNG) failed: %s\n", IMG_GetError());
-        return false;
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
     }
     // Renderer backend selection: CLI --renderer > env ADVHD_RENDERER >
     // config.txt renderer= > auto.
@@ -520,18 +520,16 @@ bool Host::init()
     // only when the window already has that flag (otherwise it resets to ES 2).
     // Fall back to a plain window when the video driver has no GL support.
     {
-        Uint32 wflags = SDL_WINDOW_RESIZABLE;
+        SDL_WindowFlags wflags = SDL_WINDOW_RESIZABLE;
         if (req != "software") {
-            win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                    opts_.width, opts_.height, wflags | SDL_WINDOW_OPENGL);
+            win_ = SDL_CreateWindow("AdvHD Emulator", opts_.width, opts_.height, wflags | SDL_WINDOW_OPENGL);
             if (!win_) {
                 SDL_ClearError();
                 SDL_GL_ResetAttributes();
             }
         }
         if (!win_) {
-            win_ = SDL_CreateWindow("AdvHD Emulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                    opts_.width, opts_.height, wflags);
+            win_ = SDL_CreateWindow("AdvHD Emulator", opts_.width, opts_.height, wflags);
         }
         if (!win_) {
             fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -539,75 +537,60 @@ bool Host::init()
         }
     }
     {
-        // SDL2 selects a backend by name through SDL_HINT_RENDER_DRIVER.  It has
-        // a single GLES renderer ("opengles2") whose context version follows the
-        // SDL_GL attributes when the window is already GL-capable, so we can
-        // explicitly ask it for an OpenGL ES 3.0 context when available.
-        auto tryRenderer = [&](const char *drv, Uint32 flags) -> SDL_Renderer * {
-            if (drv) SDL_SetHint(SDL_HINT_RENDER_DRIVER, drv);
-            else SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
-            SDL_Renderer *r = SDL_CreateRenderer(win_, -1, flags);
+        // SDL3 takes the renderer driver name directly in SDL_CreateRenderer();
+        // OpenGL ES 3/2 contexts are requested through the GL attribute probe
+        // (opengles2 renderer) like before, "opengl" is the desktop GL
+        // renderer, "software" the CPU renderer.
+        auto tryRenderer = [&](const char *drv, bool vsync) -> SDL_Renderer * {
+            SDL_Renderer *r = SDL_CreateRenderer(win_, drv);
             if (!r) {
-                logf("ui", "renderer '%s' flags=0x%x unavailable: %s", drv ? drv : "auto", (unsigned)flags, SDL_GetError());
+                logf("ui", "renderer '%s' unavailable: %s", drv ? drv : "auto", SDL_GetError());
+                return nullptr;
             }
+            SDL_SetRenderVSync(r, vsync ? 1 : 0);
             return r;
-        };
-        auto tryGpu = [&](const char *drv) -> SDL_Renderer * {
-            SDL_Renderer *r = tryRenderer(drv, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-            if (!r) r = tryRenderer(drv, SDL_RENDERER_ACCELERATED);
-            return r;
-        };
-        auto glString = [&](unsigned int name) -> const char * {
-            typedef const unsigned char *(*GetStringFn)(unsigned int);
-            GetStringFn fn = (GetStringFn)SDL_GL_GetProcAddress("glGetString");
-            if (!fn || !SDL_GL_GetCurrentContext()) return nullptr;
-            return (const char *)fn(name);
-        };
-        auto esMajor = [&]() -> int {
-            const char *v = glString(0x1F02); // GL_VERSION
-            if (!v || strncmp(v, "OpenGL ES ", 10) != 0) return 0;
-            return atoi(v + 10);
         };
         auto tryGles = [&](int major, int minor) -> SDL_Renderer * {
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
-            SDL_Renderer *r = tryRenderer("opengles2", SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-            if (!r) r = tryRenderer("opengles2", SDL_RENDERER_ACCELERATED);
-            return r;
-        };
-        auto tryEs3 = [&]() -> SDL_Renderer * {
-            SDL_Renderer *r = tryGles(3, 0);
-            if (r) {
-                int maj = esMajor();
-                if (maj < 3) {
-                    logf("ui", "OpenGL ES 3 context not provided (got ES%d), falling back to ES2", maj);
-                    SDL_DestroyRenderer(r);
-                    r = nullptr;
-                } else {
-                    logf("ui", "OpenGL ES 3 context active (%s)", glString(0x1F02) ? glString(0x1F02) : "ES3");
-                }
-            }
+            SDL_Renderer *r = tryRenderer("opengles2", true);
+            if (!r) r = tryRenderer("opengles2", false);
             return r;
         };
         auto tryNamed = [&](const std::string &name) -> SDL_Renderer * {
             if (name == "opengles3") {
-                return tryEs3();
+                SDL_Renderer *r = tryGles(3, 0);
+                if (r) {
+                    const char *v = glString(0x1F02);
+                    if (v && strncmp(v, "OpenGL ES 3", 11) != 0) {
+                        logf("ui", "OpenGL ES 3 context not provided (%s), falling back to ES2", v ? v : "?");
+                        SDL_DestroyRenderer(r);
+                        r = tryGles(2, 0);
+                    } else if (r) {
+                        logf("ui", "OpenGL ES 3 context active (%s)", v ? v : "ES3");
+                    }
+                } else {
+                    r = tryGles(2, 0);
+                }
+                return r;
             }
             if (name == "opengles2") {
                 return tryGles(2, 0);
             }
             if (name == "opengles") {
                 SDL_GL_ResetAttributes();
-                return tryGpu("opengles");
+                return tryRenderer("opengles2", true);
             }
             if (name == "opengl") {
                 SDL_GL_ResetAttributes();
-                return tryGpu("opengl");
+                SDL_Renderer *r = tryRenderer("opengl", true);
+                if (!r) r = tryRenderer("opengl", false);
+                return r;
             }
             if (name == "software") {
                 SDL_GL_ResetAttributes();
-                return tryRenderer("software", 0);
+                return tryRenderer("software", false);
             }
             return nullptr;
         };
@@ -617,7 +600,7 @@ bool Host::init()
             if (!ren_) logf("ui", "requested renderer '%s' failed, falling back to auto priority", req.c_str());
         }
         if (!ren_) {
-            static const char *const kPriority[] = {"opengles3", "opengles2", "opengles", "opengl", "software"};
+            static const char *const kPriority[] = {"opengles3", "opengles2", "opengl", "software"};
             for (const char *cand : kPriority) {
                 if (req == cand) continue; // already tried above
                 ren_ = tryNamed(cand);
@@ -625,7 +608,7 @@ bool Host::init()
             }
             if (!ren_) {
                 SDL_GL_ResetAttributes();
-                ren_ = tryRenderer(nullptr, 0);
+                ren_ = tryRenderer(nullptr, false);
             }
         }
         if (!ren_) {
@@ -637,10 +620,10 @@ bool Host::init()
     SDL_SetRenderDrawBlendMode(ren_, SDL_BLENDMODE_BLEND);
     // Render the 1920x1080 logical frame into an offscreen target so the
     // "宽屏模式" presentation modes (stretch / cover-crop / 1:1) can be applied
-    // when blitting to the window.  Fall back to SDL logical size if the
-    // renderer does not support target textures.
+    // when blitting to the window.  Fall back to SDL logical presentation if
+    // the renderer does not support target textures.
     frameTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
-    if (frameTex_ && SDL_SetRenderTarget(ren_, frameTex_) == 0) {
+    if (frameTex_ && SDL_SetRenderTarget(ren_, frameTex_)) {
         SDL_SetRenderTarget(ren_, nullptr);
         SDL_SetTextureBlendMode(frameTex_, SDL_BLENDMODE_NONE);
         frameTexW_ = SCREEN_W;
@@ -652,23 +635,20 @@ bool Host::init()
         SDL_RenderSetLogicalSize(ren_, SCREEN_W, SCREEN_H);
     }
     {
-        SDL_RendererInfo ri;
-        const char *rn = "?";
-        if (SDL_GetRendererInfo(ren_, &ri) == 0 && ri.name) rn = ri.name;
+        const char *rn = SDL_GetRendererName(ren_);
+        if (!rn) rn = "?";
         int ow = 0, oh = 0;
         SDL_GetRendererOutputSize(ren_, &ow, &oh);
         const char *glv = nullptr;
         if (strstr(rn, "opengl") || strstr(rn, "opengles")) {
-            typedef const unsigned char *(*GetStringFn)(unsigned int);
-            GetStringFn gs = (GetStringFn)SDL_GL_GetProcAddress("glGetString");
-            if (gs && SDL_GL_GetCurrentContext()) glv = (const char *)gs(0x1F02);
+            glv = glString(0x1F02);
         }
         logf("ui", "video driver: %s, renderer: %s (%s), frameTarget=%d output=%dx%d", SDL_GetCurrentVideoDriver(),
              rn, glv && glv[0] ? glv : "software", (int)useFrameTarget_, ow, oh);
     }
 
-    if (TTF_Init() != 0) {
-        fprintf(stderr, "TTF_Init failed: %s\n", TTF_GetError());
+    if (!TTF_Init()) {
+        fprintf(stderr, "TTF_Init failed: %s\n", SDL_GetError());
         return false;
     }
     const char *fontCandidates[] = {
@@ -694,7 +674,7 @@ bool Host::init()
     fontSmall_ = TTF_OpenFont(fontPath.c_str(), 22);
     fontBig_ = TTF_OpenFont(fontPath.c_str(), 46);
     if (!fontBody_ || !fontName_ || !fontChoice_ || !fontUi_ || !fontSmall_ || !fontBig_) {
-        fprintf(stderr, "TTF_OpenFont failed: %s\n", TTF_GetError());
+        fprintf(stderr, "TTF_OpenFont failed: %s\n", SDL_GetError());
         return false;
     }
     loadDialogFrame();
@@ -726,7 +706,7 @@ bool Host::init()
 
     if (!opts_.noAudio) {
         if (Mix_Init(MIX_INIT_OGG) & MIX_INIT_OGG) {
-            if (Mix_OpenAudio(44100, MIX_DEFAULT_FORMAT, 2, 2048) == 0) {
+            if (Mix_OpenAudio(44100, MIX_DEFAULT_FORMAT, 2, 2048)) {
                 Mix_AllocateChannels(16);
                 audioOk_ = true;
             } else {
@@ -1146,7 +1126,6 @@ void Host::shutdown()
     ren_ = nullptr;
     win_ = nullptr;
     TTF_Quit();
-    IMG_Quit();
     SDL_Quit();
 }
 
@@ -1161,7 +1140,7 @@ static SDL_Surface *unpremultipliedCopy(SDL_Surface *src)
     if (!src) return nullptr;
     SDL_Surface *c = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
     if (!c) return nullptr;
-    if (SDL_LockSurface(c) != 0) return c;
+    if (!SDL_LockSurface(c)) return c;
     Uint8 *p = (Uint8 *)c->pixels;
     for (int y = 0; y < c->h; ++y) {
         Uint8 *row = p + (size_t)y * c->pitch;
@@ -1193,9 +1172,7 @@ SDL_Texture *Host::makeTextureFromMemory(const std::vector<uint8_t> &bytes, int 
     SDL_FreeSurface(surf);
     if (t) {
         SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
-#endif
+        SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
     }
     return t;
 }
@@ -1280,15 +1257,15 @@ Host::Tex *Host::getTex(ResKind kind, const std::string &rawName)
 static void blitSurfaceOverlay(SDL_Surface *dst, SDL_Surface *src, int dx, int dy, float alphaMul)
 {
     if (!dst || !src || !dst->pixels || !src->pixels) return;
-    if (src->format->format != SDL_PIXELFORMAT_ABGR8888) {
+    if (src->format != SDL_PIXELFORMAT_ABGR8888) {
         SDL_Surface *conv = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ABGR8888, 0);
         if (!conv) return;
         blitSurfaceOverlay(dst, conv, dx, dy, alphaMul);
         SDL_FreeSurface(conv);
         return;
     }
-    if (SDL_LockSurface(dst) != 0) return;
-    if (SDL_LockSurface(src) != 0) { SDL_UnlockSurface(dst); return; }
+    if (!SDL_LockSurface(dst)) return;
+    if (!SDL_LockSurface(src)) { SDL_UnlockSurface(dst); return; }
     const Uint8 *sp = (const Uint8 *)src->pixels;
     Uint8 *dp = (Uint8 *)dst->pixels;
     for (int y = 0; y < src->h; ++y) {
@@ -1423,7 +1400,7 @@ void Host::loadDialogFrame()
     if (!best) return;
     dialogTex_ = makeTextureFromMemory(best->png, dialogW_, dialogH_);
     logf("ui", "dialog frame layer idx=%d id=%d box=%d,%d %dx%d png=%zu tex=%dx%d %s", best->index, best->id,
-         best->x, best->y, best->w, best->h, best->png.size(), dialogW_, dialogH_, dialogTex_ ? "ok" : IMG_GetError());
+         best->x, best->y, best->w, best->h, best->png.size(), dialogW_, dialogH_, dialogTex_ ? "ok" : SDL_GetError());
 }
 
 void Host::applyAudioVolumes()
@@ -1771,11 +1748,10 @@ void Host::applyWindowSize(int w, int h)
     // clamp to the usable display area keeping the 16:9 ratio ("如果屏幕尺寸
     // 未达到规定要求，将自动调整为最接近的尺寸")
     int dw = w, dh = h;
-    int disp = SDL_GetWindowDisplayIndex(win_);
-    if (disp < 0) disp = 0;
+    SDL_DisplayID disp = SDL_GetDisplayForWindow(win_);
     SDL_Rect ub;
-    if (SDL_GetDisplayBounds(disp, &ub) == 0 && ub.w > 0 && ub.h > 0) { dw = ub.w; dh = ub.h; }
-    else if (SDL_DisplayMode dm; SDL_GetCurrentDisplayMode(disp, &dm) == 0) { dw = dm.w; dh = dm.h; }
+    if (SDL_GetDisplayUsableBounds(disp, &ub) && ub.w > 0 && ub.h > 0) { dw = ub.w; dh = ub.h; }
+    else if (const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(disp); dm && dm->w > 0 && dm->h > 0) { dw = dm->w; dh = dm->h; }
     if (dw > 0 && dh > 0 && (w > dw || h > dh)) {
         double sc = std::min((double)dw / w, (double)dh / h);
         w = std::max(320, (int)(w * sc));
@@ -1792,7 +1768,7 @@ void Host::applyConfig(bool applyFullscreen)
     game_.autoplayMsgDelay = cfg_.autoDelayCs / 100.0;
     if (audioOk_) applyAudioVolumes();
     if (applyFullscreen && win_) {
-        SDL_SetWindowFullscreen(win_, cfg_.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        SDL_SetWindowFullscreen(win_, cfg_.fullscreen);
     }
 }
 
@@ -1983,34 +1959,32 @@ void Host::renderMovie()
 // ---------------------------------------------------------------------------
 void Host::handleEvent(const SDL_Event &ev)
 {
-    if (ev.type == SDL_QUIT) {
+    if (ev.type == SDL_EVENT_QUIT) {
         running_ = false;
         return;
     }
     if (movieActive_) {
         // any click / key skips the movie (after a short grace period)
-        if (ev.type == SDL_KEYDOWN ||
-            (ev.type == SDL_MOUSEBUTTONDOWN && (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT))) {
+        if (ev.type == SDL_EVENT_KEY_DOWN ||
+            (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT))) {
             if (movie_.position() > 0.25) skipMovie();
         }
         return;
     }
-    if (ev.type == SDL_WINDOWEVENT) {
-        if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev.window.event == SDL_WINDOWEVENT_RESIZED) {
-            // refresh aspect-dependent script previews (config System page)
-            if (luaReady_ && luaUi_.hasLayerSet("configBase")) notifyScreenChanged();
-        }
+    if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        // refresh aspect-dependent script previews (config System page)
+        if (luaReady_ && luaUi_.hasLayerSet("configBase")) notifyScreenChanged();
         return;
     }
-    if (ev.type == SDL_TEXTINPUT) {
+    if (ev.type == SDL_EVENT_TEXT_INPUT) {
         if (luaReady_ && luaUi_.commandLineActive()) {
             luaUi_.commandLineInput(ev.text.text);
             return;
         }
     }
-    if (ev.type == SDL_KEYDOWN) {
-        SDL_Keycode k = ev.key.keysym.sym;
-        if (k == SDLK_F11 || (k == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT))) {
+    if (ev.type == SDL_EVENT_KEY_DOWN) {
+        SDL_Keycode k = ev.key.key;
+        if (k == SDLK_F11 || (k == SDLK_RETURN && (ev.key.mod & SDL_KMOD_ALT))) {
             toggleFullscreen();
             return;
         }
@@ -2027,8 +2001,8 @@ void Host::handleEvent(const SDL_Event &ev)
             onEscape();
         } else if (overlay_ != Overlay::None) {
             // overlay keyboard navigation
-            bool prevKey = (k == SDLK_LEFT || k == SDLK_PAGEUP || k == SDLK_a || k == SDLK_q);
-            bool nextKey = (k == SDLK_RIGHT || k == SDLK_PAGEDOWN || k == SDLK_d || k == SDLK_e);
+            bool prevKey = (k == SDLK_LEFT || k == SDLK_PAGEUP || k == SDLK_A || k == SDLK_Q);
+            bool nextKey = (k == SDLK_RIGHT || k == SDLK_PAGEDOWN || k == SDLK_D || k == SDLK_E);
             if (overlay_ == Overlay::Load || overlay_ == Overlay::Save) {
                 int maxPage = (kSaveSlotCount - 1) / 6;
                 if (prevKey && slotPage_ > 0) { --slotPage_; refreshSlots(); }
@@ -2064,7 +2038,7 @@ void Host::handleEvent(const SDL_Event &ev)
         } else if (k >= SDLK_1 && k <= SDLK_9) {
             if (game_.state() == RunState::WaitingChoice) game_.choose(k - SDLK_1);
         }
-    } else if (ev.type == SDL_MOUSEMOTION) {
+    } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
         float lx = 0, ly = 0;
         if (scriptedEvents_ > 0) {
             --scriptedEvents_;
@@ -2087,7 +2061,7 @@ void Host::handleEvent(const SDL_Event &ev)
             luaUi_.setGestureOverlay(rGestureDir_ >= 0 ? rGestureDir_ : 0, rGestureDir_ >= 0, (int)elapsedMs);
         }
         if (overlay_ == Overlay::Config && mouseDown_ && dragSlider_ >= 0) updateConfigSlider(dragSlider_);
-    } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
+    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         float wx = (float)ev.button.x, wy = (float)ev.button.y;
         float lx = wx, ly = wy;
         if (scriptedEvents_ > 0) --scriptedEvents_;
@@ -2161,7 +2135,7 @@ void Host::handleEvent(const SDL_Event &ev)
                 }
             }
         }
-    } else if (ev.type == SDL_MOUSEBUTTONUP) {
+    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
         float wx = (float)ev.button.x, wy = (float)ev.button.y;
         float lx = wx, ly = wy;
         if (scriptedEvents_ > 0) --scriptedEvents_;
@@ -2194,7 +2168,7 @@ void Host::handleEvent(const SDL_Event &ev)
             mouseDown_ = false;
             dragSlider_ = -1;
         }
-    } else if (ev.type == SDL_MOUSEWHEEL) {
+    } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
         if (luaReady_) luaUi_.onMouseWheel(ev.wheel.y);
     }
 }
@@ -2715,14 +2689,14 @@ static bool encodePngSurface(SDL_Surface *surf, std::string &out, int level)
     if (!surf || surf->w <= 0 || surf->h <= 0) return false;
     SDL_Surface *s = surf;
     SDL_Surface *conv = nullptr;
-    if (s->format->format != SDL_PIXELFORMAT_ABGR8888) {
+    if (s->format != SDL_PIXELFORMAT_ABGR8888) {
         conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0);
         if (!conv) return false;
         s = conv;
     }
     out.clear();
     bool ok = false;
-    if (SDL_LockSurface(s) == 0) {
+    if (SDL_LockSurface(s)) {
         png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
         png_infop info = png ? png_create_info_struct(png) : nullptr;
         if (png && info) {
@@ -2803,8 +2777,8 @@ void Host::capturePendingShot()
         oh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
         pendingShot_.resize((size_t)ow * oh * 4);
         bool readOk = false;
-        if (SDL_SetRenderTarget(ren_, frameTex_) == 0) {
-            readOk = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) == 0;
+        if (SDL_SetRenderTarget(ren_, frameTex_)) {
+            readOk = sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) == 0;
             SDL_SetRenderTarget(ren_, nullptr);
         }
         if (!readOk) {
@@ -2823,7 +2797,7 @@ void Host::capturePendingShot()
             return;
         }
         pendingShot_.resize((size_t)ow * oh * 4);
-        if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) != 0) {
+        if (sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) != 0) {
             logf("save", "capture screenshot failed: %s", SDL_GetError());
             pendingShot_.clear();
             pendingShotW_ = pendingShotH_ = 0;
@@ -3994,7 +3968,7 @@ void Host::captureLogThumbnail()
     SDL_GetRendererOutputSize(ren_, &sw, &sh); // active target size when a target is set
     if (sw <= 0 || sh <= 0) return;
     std::vector<uint8_t> px((size_t)sw * (size_t)sh * 4);
-    if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) return;
+    if (sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) return;
     const int tw = 192, th = 108;
     SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(px.data(), sw, sh, 32, sw * 4, SDL_PIXELFORMAT_ABGR8888);
     if (!full) return;
@@ -4270,14 +4244,14 @@ void Host::saveScreenshot(const std::string &path)
         // back buffer: after SDL_RenderPresent the back buffer content is
         // undefined (on GLES/EGL it is commonly cleared to black).  Scale the
         // grabbed frame to the window output size, matching earlier output.
-        if (SDL_SetRenderTarget(ren_, frameTex_) != 0) {
+        if (!SDL_SetRenderTarget(ren_, frameTex_)) {
             logf("shot", "SetRenderTarget failed: %s", SDL_GetError());
             return;
         }
         const int fw = frameTexW_ > 0 ? frameTexW_ : logicalW_;
         const int fh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
         std::vector<uint8_t> fpix((size_t)fw * fh * 4);
-        int rc = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), fw * 4);
+        int rc = sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), fw * 4);
         SDL_SetRenderTarget(ren_, nullptr);
         if (rc != 0) {
             logf("shot", "RenderReadPixels(frame) failed: %s", SDL_GetError());
@@ -4293,18 +4267,18 @@ void Host::saveScreenshot(const std::string &path)
         }
         SDL_BlitScaled(full, nullptr, surf, nullptr);
         SDL_FreeSurface(full);
-        if (IMG_SavePNG(surf, path.c_str()) != 0) logf("shot", "IMG_SavePNG failed: %s", IMG_GetError());
+        if (!IMG_SavePNG(surf, path.c_str())) logf("shot", "IMG_SavePNG failed: %s", SDL_GetError());
         SDL_FreeSurface(surf);
         return;
     }
     std::vector<uint8_t> pixels((size_t)ow * oh * 4);
-    if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pixels.data(), ow * 4) != 0) {
+    if (sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pixels.data(), ow * 4) != 0) {
         logf("shot", "RenderReadPixels failed: %s", SDL_GetError());
         return;
     }
     SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormatFrom(pixels.data(), ow, oh, 32, ow * 4, SDL_PIXELFORMAT_ABGR8888);
     if (!surf) return;
-    if (IMG_SavePNG(surf, path.c_str()) != 0) logf("shot", "IMG_SavePNG failed: %s", IMG_GetError());
+    if (!IMG_SavePNG(surf, path.c_str())) logf("shot", "IMG_SavePNG failed: %s", SDL_GetError());
     SDL_FreeSurface(surf);
 }
 
@@ -4328,7 +4302,7 @@ int Host::run()
             c.done = true;
             SDL_Event me;
             SDL_zero(me);
-            me.type = SDL_MOUSEMOTION;
+            me.type = SDL_EVENT_MOUSE_MOTION;
             me.motion.x = (Sint32)c.x;
             me.motion.y = (Sint32)c.y;
             ++scriptedEvents_;
@@ -4340,24 +4314,24 @@ int Host::run()
             c.done = true;
             SDL_Event me;
             SDL_zero(me);
-            me.type = SDL_MOUSEMOTION;
+            me.type = SDL_EVENT_MOUSE_MOTION;
             me.motion.x = (Sint32)c.x;
             me.motion.y = (Sint32)c.y;
             ++scriptedEvents_;
             SDL_PushEvent(&me);
             SDL_zero(me);
-            me.type = SDL_MOUSEBUTTONDOWN;
+            me.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
             me.button.button = (Uint8)c.button;
-            me.button.state = SDL_PRESSED;
+            me.button.down = true;
             me.button.clicks = 1;
             me.button.x = (Sint32)c.x;
             me.button.y = (Sint32)c.y;
             ++scriptedEvents_;
             SDL_PushEvent(&me);
             SDL_zero(me);
-            me.type = SDL_MOUSEBUTTONUP;
+            me.type = SDL_EVENT_MOUSE_BUTTON_UP;
             me.button.button = (Uint8)c.button;
-            me.button.state = SDL_RELEASED;
+            me.button.down = false;
             me.button.clicks = 1;
             me.button.x = (Sint32)c.x;
             me.button.y = (Sint32)c.y;
@@ -4385,7 +4359,7 @@ int Host::run()
                 auto pushMotion = [&](int x, int y, Uint32 state) {
                     SDL_Event me;
                     SDL_zero(me);
-                    me.type = SDL_MOUSEMOTION;
+                    me.type = SDL_EVENT_MOUSE_MOTION;
                     me.motion.x = (Sint32)x;
                     me.motion.y = (Sint32)y;
                     me.motion.state = state;
@@ -4396,9 +4370,9 @@ int Host::run()
                     pushMotion(d.x1, d.y1, 0);
                     SDL_Event me;
                     SDL_zero(me);
-                    me.type = SDL_MOUSEBUTTONDOWN;
+                    me.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
                     me.button.button = (Uint8)d.button;
-                    me.button.state = SDL_PRESSED;
+                    me.button.down = true;
                     me.button.clicks = 1;
                     me.button.x = (Sint32)d.x1;
                     me.button.y = (Sint32)d.y1;
@@ -4415,9 +4389,9 @@ int Host::run()
                         pushMotion(d.x2, d.y2, mask);
                         SDL_Event me;
                         SDL_zero(me);
-                        me.type = SDL_MOUSEBUTTONUP;
+                        me.type = SDL_EVENT_MOUSE_BUTTON_UP;
                         me.button.button = (Uint8)d.button;
-                        me.button.state = SDL_RELEASED;
+                        me.button.down = false;
                         me.button.clicks = 1;
                         me.button.x = (Sint32)d.x2;
                         me.button.y = (Sint32)d.y2;
@@ -4550,8 +4524,8 @@ int Host::run()
             bool cmdActive = luaUi_.commandLineActive();
             if (cmdActive != cmdTextInputOn_) {
                 cmdTextInputOn_ = cmdActive;
-                if (cmdActive) SDL_StartTextInput();
-                else SDL_StopTextInput();
+                if (cmdActive) SDL_StartTextInput(win_);
+                else SDL_StopTextInput(win_);
             }
             luaUi_.update(dt);
             if (pendingSavePageRefresh_ > 0) {

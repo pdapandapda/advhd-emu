@@ -9,10 +9,10 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
-pkg_check_modules(SDL2_IMAGE REQUIRED IMPORTED_TARGET SDL2_image)
-pkg_check_modules(SDL2_MIXER REQUIRED IMPORTED_TARGET SDL2_mixer)
-pkg_check_modules(SDL2_TTF REQUIRED IMPORTED_TARGET SDL2_ttf)
+pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+pkg_check_modules(SDL3_IMAGE REQUIRED IMPORTED_TARGET sdl3-image)
+pkg_check_modules(SDL3_TTF REQUIRED IMPORTED_TARGET sdl3-ttf)
+pkg_check_modules(VORBISFILE REQUIRED IMPORTED_TARGET vorbisfile)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 
@@ -39,6 +39,7 @@ add_executable(advhd-emu
     src/core/pna.cpp
     src/core/vm.cpp
     src/platform/config.cpp
+    src/platform/audio.cpp
     src/platform/nativesave.cpp
     src/platform/movie.cpp
     src/platform/luaui.cpp
@@ -47,11 +48,15 @@ add_executable(advhd-emu
 
 target_include_directories(advhd-emu PRIVATE src)
 target_compile_options(advhd-emu PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_definitions(advhd-emu PRIVATE SDL_DISABLE_OLD_NAMES=1)
+# Prefer the distribution SDL3 over any older /usr/local/lib build with the same soname
+# (FFmpeg lives in /usr/local/lib, so CMake adds that to RPATH).
+target_link_options(advhd-emu PRIVATE "-Wl,-rpath,/usr/lib/aarch64-linux-gnu")
 target_link_libraries(advhd-emu PRIVATE
-    PkgConfig::SDL2
-    PkgConfig::SDL2_IMAGE
-    PkgConfig::SDL2_MIXER
-    PkgConfig::SDL2_TTF
+    PkgConfig::SDL3
+    PkgConfig::SDL3_IMAGE
+    PkgConfig::SDL3_TTF
+    PkgConfig::VORBISFILE
     PkgConfig::FFMPEG
     PkgConfig::PNG
     lua53
