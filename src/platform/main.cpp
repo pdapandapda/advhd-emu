@@ -494,7 +494,7 @@ bool Host::init()
     }
     // Renderer backend selection: CLI --renderer > env ADVHD_RENDERER >
     // config.txt renderer= > auto.
-    // Priority: OpenGL ES 3 > OpenGL ES 2 > OpenGL ES > OpenGL > software.
+    // Priority (same as lune / krkr): Vulkan > OpenGL ES 3 > OpenGL ES 2 > OpenGL > software.
     std::string req = opts_.renderer;
     if (req.empty()) {
         const char *env = getenv("ADVHD_RENDERER");
@@ -507,12 +507,13 @@ bool Host::init()
     }
     for (auto &c : req) c = (char)tolower((unsigned char)c);
     if (req == "gl") req = "opengl";
+    else if (req == "vulkan" || req == "vk") req = "vulkan";
     else if (req == "gles" || req == "gles1" || req == "opengles") req = "opengles";
     else if (req == "gles2" || req == "glesv2" || req == "opengles2") req = "opengles2";
     else if (req == "gles3" || req == "glesv3" || req == "opengles3" || req == "es3") req = "opengles3";
     else if (req == "sw" || req == "cpu") req = "software";
-    if (req != "opengl" && req != "opengles" && req != "opengles2" && req != "opengles3" &&
-        req != "software")
+    if (req != "vulkan" && req != "opengl" && req != "opengles" && req != "opengles2" &&
+        req != "opengles3" && req != "software")
         req = "auto";
 
     // GL-capable video backends need a window created with SDL_WINDOW_OPENGL:
@@ -559,6 +560,12 @@ bool Host::init()
             return r;
         };
         auto tryNamed = [&](const std::string &name) -> SDL_Renderer * {
+            if (name == "vulkan") {
+                SDL_GL_ResetAttributes();
+                SDL_Renderer *r = tryRenderer("vulkan", true);
+                if (!r) r = tryRenderer("vulkan", false);
+                return r;
+            }
             if (name == "opengles3") {
                 SDL_Renderer *r = tryGles(3, 0);
                 if (r) {
@@ -600,7 +607,7 @@ bool Host::init()
             if (!ren_) logf("ui", "requested renderer '%s' failed, falling back to auto priority", req.c_str());
         }
         if (!ren_) {
-            static const char *const kPriority[] = {"opengles3", "opengles2", "opengl", "software"};
+            static const char *const kPriority[] = {"vulkan", "opengles3", "opengles2", "opengl", "software"};
             for (const char *cand : kPriority) {
                 if (req == cand) continue; // already tried above
                 ren_ = tryNamed(cand);
@@ -640,7 +647,9 @@ bool Host::init()
         int ow = 0, oh = 0;
         SDL_GetRendererOutputSize(ren_, &ow, &oh);
         const char *glv = nullptr;
-        if (strstr(rn, "opengl") || strstr(rn, "opengles")) {
+        if (strstr(rn, "vulkan")) {
+            glv = "vulkan";
+        } else if (strstr(rn, "opengl") || strstr(rn, "opengles")) {
             glv = glString(0x1F02);
         }
         logf("ui", "video driver: %s, renderer: %s (%s), frameTarget=%d output=%dx%d", SDL_GetCurrentVideoDriver(),
@@ -4837,8 +4846,9 @@ void printUsage(const char *argv0)
            "  --shot-interval <sec>  screenshot interval (default 1.0)\n"
            "  --width <w> --height <h>  window size (default 1280x720)\n"
            "  --fullscreen          start in fullscreen (also toggled with F11 / Alt+Enter)\n"
-           "  --renderer <name>     rendering backend: auto | opengles3 | opengles2 | opengles | opengl | software\n"
-           "                         (also ADVHD_RENDERER env or config.txt renderer=)\n"
+           "  --renderer <name>     rendering backend: auto | vulkan | gles3 | gles2 | opengl | software\n"
+           "                         (aliases: opengles3/opengles2/opengles; also ADVHD_RENDERER env or config.txt renderer=)\n"
+           "                         auto priority: vulkan > gles3 > gles2 > opengl > software\n"
            "  --no-audio --no-typewriter --log --verbose\n"
            "  --dump-script <name>   disassemble a ws2 script and exit\n",
            argv0);

@@ -32,7 +32,7 @@ target_include_directories(lua53 PUBLIC third_party/lua-5.3.6/src)
 target_compile_definitions(lua53 PRIVATE LUA_USE_POSIX LUA_USE_DLOPEN)
 target_link_libraries(lua53 PUBLIC m dl)
 
-add_executable(advhd-emu
+set(ADVHD_SOURCES
     src/core/util.cpp
     src/core/arc.cpp
     src/core/ws2.cpp
@@ -45,6 +45,8 @@ add_executable(advhd-emu
     src/platform/luaui.cpp
     src/platform/main.cpp
 )
+
+add_executable(advhd-emu ${ADVHD_SOURCES})
 
 target_include_directories(advhd-emu PRIVATE src)
 target_compile_options(advhd-emu PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -61,3 +63,26 @@ target_link_libraries(advhd-emu PRIVATE
     PkgConfig::PNG
     lua53
 )
+
+# ---------------------------------------------------------------------------
+# 合并仓库：统一前端 vnrun 通过 dlopen 加载 libadvhd_kernel.so
+# main.cpp 以 -Dmain=advhd_main 编译，kernel_entry.cpp 导出 vn_kernel_api
+# ---------------------------------------------------------------------------
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set_target_properties(lua53 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(advhd_kernel SHARED ${ADVHD_SOURCES} src/kernel_entry.cpp)
+target_include_directories(advhd_kernel PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+target_compile_options(advhd_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_definitions(advhd_kernel PRIVATE SDL_DISABLE_OLD_NAMES=1 main=advhd_main)
+target_link_options(advhd_kernel PRIVATE "-Wl,-rpath,/usr/lib/aarch64-linux-gnu")
+target_link_libraries(advhd_kernel PRIVATE
+    PkgConfig::SDL3
+    PkgConfig::SDL3_IMAGE
+    PkgConfig::SDL3_TTF
+    PkgConfig::VORBISFILE
+    PkgConfig::FFMPEG
+    PkgConfig::PNG
+    lua53
+)
+set_target_properties(advhd_kernel PROPERTIES OUTPUT_NAME "advhd_kernel")
