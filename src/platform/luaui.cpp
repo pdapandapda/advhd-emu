@@ -268,6 +268,7 @@ struct LuaUIImpl {
     SDL_Texture *previewSnap = nullptr;
     int previewSnapW = 0, previewSnapH = 0;
     bool previewSnapValid = false;
+    bool previewSnapGpu = false; // TARGET texture composed on GPU (not streaming upload)
     bool previewCapturePending = false;
     std::unordered_map<std::string, int> logHeightCache;
     int logPageLines = 4;
@@ -2847,9 +2848,33 @@ bool LuaUIImpl::setHasActivePreview(const LayerSet *s) const
 
 bool LuaUIImpl::capturePreviewSnapshot()
 {
-    // Read the frame rendered so far (title screen or game scene, before the
-    // config UI set is drawn) from the active render target into a texture.
+    // Snapshot the frame rendered so far (title screen or game scene, before
+    // the config UI set is drawn).  With a render-target frame (normal GPU
+    // path) the snapshot is a GPU-only target-to-target copy; the CPU readback
+    // fallback is only used when the renderer draws straight to the window.
     if (!ren) return false;
+    SDL_Texture *curTarget = SDL_GetRenderTarget(ren);
+    if (curTarget) {
+        float fw = 0.f, fh = 0.f;
+        SDL_GetTextureSize(curTarget, &fw, &fh);
+        int sw = (int)fw, sh = (int)fh; // active target size in pixels
+        if (sw <= 0 || sh <= 0) return false;
+        if (!previewSnap || previewSnapW != sw || previewSnapH != sh || !previewSnapGpu) {
+            if (previewSnap) SDL_DestroyTexture(previewSnap);
+            previewSnap = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                            SDL_TEXTUREACCESS_TARGET, sw, sh);
+            previewSnapW = sw;
+            previewSnapH = sh;
+            previewSnapGpu = previewSnap != nullptr;
+            if (!previewSnap) { previewSnapW = previewSnapH = 0; return false; }
+        }
+        if (sdlGpuCopyTexture(ren, curTarget, previewSnap, nullptr, nullptr, true)) {
+            SDL_SetTextureBlendMode(previewSnap, SDL_BLENDMODE_BLEND);
+            previewSnapValid = true;
+            return true;
+        }
+        log("preview snapshot GPU copy failed: %s", SDL_GetError());
+    }
     int sw = 0, sh = 0;
     SDL_GetRendererOutputSize(ren, &sw, &sh); // active target size when a target is set
     if (sw <= 0 || sh <= 0) return false;
@@ -2858,11 +2883,12 @@ bool LuaUIImpl::capturePreviewSnapshot()
         log("preview snapshot read failed: %s", SDL_GetError());
         return false;
     }
-    if (!previewSnap || previewSnapW != sw || previewSnapH != sh) {
+    if (!previewSnap || previewSnapW != sw || previewSnapH != sh || previewSnapGpu) {
         if (previewSnap) SDL_DestroyTexture(previewSnap);
         previewSnap = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, sw, sh);
         previewSnapW = sw;
         previewSnapH = sh;
+        previewSnapGpu = false;
         if (!previewSnap) { previewSnapW = previewSnapH = 0; return false; }
         SDL_SetTextureBlendMode(previewSnap, SDL_BLENDMODE_BLEND);
     }
@@ -5721,12 +5747,60 @@ void LuaUI::setLogThumbnail(int idx, int w, int h, const void *pixels)
     if (!d_ || idx < 0 || !pixels || w <= 0 || h <= 0) return;
     if (idx >= (int)d_->logThumbs.size()) d_->logThumbs.resize(idx + 1);
     if ((int)d_->logThumbSerials.size() < (int)d_->logThumbs.size()) d_->logThumbSerials.resize(d_->logThumbs.size(), 0);
+    // drop any previous GPU texture bound to this log line
+    uint32_t old = d_->logThumbSerials[idx];
+    if (old) {
+        auto it = d_->logThumbTex.find(old);
+        if (it != d_->logThumbTex.end()) {
+            if (it->second) SDL_DestroyTexture(it->second);
+            d_->logThumbTex.erase(it);
+        }
+    }
     const uint8_t *p = (const uint8_t *)pixels;
     d_->logThumbs[idx].assign(p, p + (size_t)w * (size_t)h * 4);
     d_->logThumbW = w;
     d_->logThumbH = h;
     d_->logThumbSerials[idx] = ++d_->logThumbSerialCounter;
     if (d_->logOn) d_->log("log thumbnail #%d (%dx%d)", idx, w, h);
+}
+
+void LuaUI::setLogThumbnailTexture(int idx, SDL_Texture *tex, int w, int h)
+{
+    if (!d_) { if (tex) SDL_DestroyTexture(tex); return; }
+    if (idx < 0 || !tex || w <= 0 || h <= 0) {
+        if (tex) SDL_DestroyTexture(tex);
+        return;
+    }
+    if (idx >= (int)d_->logThumbs.size()) d_->logThumbs.resize(idx + 1);
+    if ((int)d_->logThumbSerials.size() < (int)d_->logThumbs.size())
+        d_->logThumbSerials.resize(d_->logThumbs.size(), 0);
+    uint32_t old = d_->logThumbSerials[idx];
+    if (old) {
+        auto it = d_->logThumbTex.find(old);
+        if (it != d_->logThumbTex.end()) {
+            if (it->second) SDL_DestroyTexture(it->second);
+            d_->logThumbTex.erase(it);
+        }
+    }
+    d_->logThumbs[idx].clear();
+    uint32_t serial = ++d_->logThumbSerialCounter;
+    d_->logThumbSerials[idx] = serial;
+    d_->logThumbTex[serial] = tex;
+    d_->logThumbW = w;
+    d_->logThumbH = h;
+    // prune textures for log lines that are no longer present
+    if (d_->logThumbTex.size() > 64) {
+        for (auto tit = d_->logThumbTex.begin(); tit != d_->logThumbTex.end();) {
+            if (tit->first == serial) { ++tit; continue; }
+            bool used = false;
+            for (uint32_t s2 : d_->logThumbSerials) if (s2 == tit->first) { used = true; break; }
+            if (!used) {
+                if (tit->second) SDL_DestroyTexture(tit->second);
+                tit = d_->logThumbTex.erase(tit);
+            } else ++tit;
+        }
+    }
+    if (d_->logOn) d_->log("log thumbnail #%d (%dx%d, GPU)", idx, w, h);
 }
 
 void LuaUI::setLastLogVoice(const std::string &voice)

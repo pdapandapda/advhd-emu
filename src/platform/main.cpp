@@ -2778,18 +2778,28 @@ void Host::capturePendingShot()
     overlay_ = savedOverlay;
     int ow = 0, oh = 0;
     if (useFrameTarget_ && frameTex_) {
-        // The scene is rendered into the logical-size offscreen frame
-        // (1280x720) and only then scaled to the window.  Read that frame back
-        // instead of the window back buffer: fewer pixels to read and the
-        // back buffer content is undefined after present on GLES/EGL.
-        ow = frameTexW_ > 0 ? frameTexW_ : logicalW_;
-        oh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
-        pendingShot_.resize((size_t)ow * oh * 4);
-        bool readOk = false;
-        if (SDL_SetRenderTarget(ren_, frameTex_)) {
-            readOk = sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pendingShot_.data(), ow * 4) == 0;
-            SDL_SetRenderTarget(ren_, nullptr);
+        // The scene is rendered into the offscreen frame target.  Compose the
+        // save thumbnail on the GPU (downscale to kSaveThumbMaxW) and only read
+        // back that small tile for PNG encoding, instead of a full-frame
+        // readback + CPU downscale.
+        int fw = frameTexW_ > 0 ? frameTexW_ : logicalW_;
+        int fh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
+        int tw = fw, th = fh;
+        if (fw > kSaveThumbMaxW) {
+            tw = kSaveThumbMaxW;
+            th = (int)std::lround((double)fh * (double)tw / (double)fw);
+            if (th < 1) th = 1;
         }
+        SDL_Texture *thumbTex = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888,
+                                                  SDL_TEXTUREACCESS_TARGET, tw, th);
+        bool readOk = false;
+        if (thumbTex && sdlGpuCopyTexture(ren_, frameTex_, thumbTex, nullptr, nullptr, true)) {
+            pendingShot_.resize((size_t)tw * (size_t)th * 4);
+            readOk = sdlReadTexturePixels(ren_, thumbTex, SDL_PIXELFORMAT_ABGR8888,
+                                          pendingShot_.data(), tw * 4) == 0;
+            if (readOk) { ow = tw; oh = th; }
+        }
+        if (thumbTex) SDL_DestroyTexture(thumbTex);
         if (!readOk) {
             logf("save", "capture screenshot failed: %s", SDL_GetError());
             pendingShot_.clear();
@@ -3973,18 +3983,51 @@ void Host::captureLogThumbnail()
 {
     pendingLogThumb_ = false;
     if (!luaReady_ || !ren_ || pendingLogThumbIndex_ < 0) return;
+    const int tw = 192, th = 108;
+    SDL_Rect src;
+    const double targetAspect = 16.0 / 9.0;
+    // Preferred path: compose the 16:9 cropped thumbnail on the GPU straight
+    // from the active render-target frame into a small TARGET texture and let
+    // LuaUI own that texture (no full-frame CPU readback).
+    SDL_Texture *srcTarget = SDL_GetRenderTarget(ren_);
+    if (srcTarget) {
+        float sfw = 0.f, sfh = 0.f;
+        SDL_GetTextureSize(srcTarget, &sfw, &sfh);
+        int sw = (int)sfw, sh = (int)sfh;
+        if (sw > 0 && sh > 0) {
+            const double aspect = (double)sw / (double)sh;
+            if (aspect > targetAspect) {
+                src.h = sh;
+                src.w = (int)std::lround((double)sh * targetAspect);
+            } else {
+                src.w = sw;
+                src.h = (int)std::lround((double)sw / targetAspect);
+            }
+            if (src.w > sw) src.w = sw;
+            if (src.h > sh) src.h = sh;
+            src.x = (sw - src.w) / 2;
+            src.y = (sh - src.h) / 2;
+            SDL_Rect dst{0, 0, tw, th};
+            SDL_Texture *thumbTex = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888,
+                                                      SDL_TEXTUREACCESS_TARGET, tw, th);
+            if (thumbTex && sdlGpuCopyTexture(ren_, srcTarget, thumbTex, &src, &dst, true)) {
+                SDL_SetTextureBlendMode(thumbTex, SDL_BLENDMODE_BLEND);
+                luaUi_.setLogThumbnailTexture(pendingLogThumbIndex_, thumbTex, tw, th);
+                return;
+            }
+            if (thumbTex) SDL_DestroyTexture(thumbTex);
+        }
+    }
+    // Fallback (renderer draws straight to the window): CPU readback + scale.
     int sw = 0, sh = 0;
     SDL_GetRendererOutputSize(ren_, &sw, &sh); // active target size when a target is set
     if (sw <= 0 || sh <= 0) return;
     std::vector<uint8_t> px((size_t)sw * (size_t)sh * 4);
     if (sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, px.data(), sw * 4) != 0) return;
-    const int tw = 192, th = 108;
     SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(px.data(), sw, sh, 32, sw * 4, SDL_PIXELFORMAT_ABGR8888);
     if (!full) return;
     SDL_Surface *small = SDL_CreateRGBSurfaceWithFormat(0, tw, th, 32, SDL_PIXELFORMAT_ABGR8888);
     if (!small) { SDL_FreeSurface(full); return; }
-    SDL_Rect src;
-    const double targetAspect = 16.0 / 9.0;
     const double aspect = (double)sw / (double)sh;
     if (aspect > targetAspect) {
         src.h = sh;
@@ -4249,36 +4292,30 @@ void Host::saveScreenshot(const std::string &path)
     SDL_GetRendererOutputSize(ren_, &ow, &oh);
     if (ow <= 0 || oh <= 0) return;
     if (useFrameTarget_ && frameTex_) {
-        // Read back the 1920x1080 offscreen frame instead of the window
-        // back buffer: after SDL_RenderPresent the back buffer content is
-        // undefined (on GLES/EGL it is commonly cleared to black).  Scale the
-        // grabbed frame to the window output size, matching earlier output.
-        if (!SDL_SetRenderTarget(ren_, frameTex_)) {
-            logf("shot", "SetRenderTarget failed: %s", SDL_GetError());
+        // Compose the frame -> output-size scale on the GPU, then only read
+        // back the final output-sized image for PNG encoding (the offscreen
+        // frame is used instead of the window back buffer, whose content is
+        // undefined after present on GLES/EGL).
+        SDL_Texture *outTex = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888,
+                                                SDL_TEXTUREACCESS_TARGET, ow, oh);
+        if (outTex && sdlGpuCopyTexture(ren_, frameTex_, outTex, nullptr, nullptr, true)) {
+            std::vector<uint8_t> pix((size_t)ow * (size_t)oh * 4);
+            int rc = sdlReadTexturePixels(ren_, outTex, SDL_PIXELFORMAT_ABGR8888,
+                                          pix.data(), ow * 4);
+            SDL_DestroyTexture(outTex);
+            if (rc != 0) {
+                logf("shot", "RenderReadPixels failed: %s", SDL_GetError());
+                return;
+            }
+            SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormatFrom(pix.data(), ow, oh, 32, ow * 4,
+                                                                   SDL_PIXELFORMAT_ABGR8888);
+            if (!surf) return;
+            if (!IMG_SavePNG(surf, path.c_str())) logf("shot", "IMG_SavePNG failed: %s", SDL_GetError());
+            SDL_FreeSurface(surf);
             return;
         }
-        const int fw = frameTexW_ > 0 ? frameTexW_ : logicalW_;
-        const int fh = frameTexH_ > 0 ? frameTexH_ : logicalH_;
-        std::vector<uint8_t> fpix((size_t)fw * fh * 4);
-        int rc = sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, fpix.data(), fw * 4);
-        SDL_SetRenderTarget(ren_, nullptr);
-        if (rc != 0) {
-            logf("shot", "RenderReadPixels(frame) failed: %s", SDL_GetError());
-            return;
-        }
-        SDL_Surface *full = SDL_CreateRGBSurfaceWithFormatFrom(fpix.data(), fw, fh, 32, fw * 4,
-                                                               SDL_PIXELFORMAT_ABGR8888);
-        if (!full) return;
-        SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ABGR8888);
-        if (!surf) {
-            SDL_FreeSurface(full);
-            return;
-        }
-        SDL_BlitScaled(full, nullptr, surf, nullptr);
-        SDL_FreeSurface(full);
-        if (!IMG_SavePNG(surf, path.c_str())) logf("shot", "IMG_SavePNG failed: %s", SDL_GetError());
-        SDL_FreeSurface(surf);
-        return;
+        if (outTex) SDL_DestroyTexture(outTex);
+        // fall through to the CPU readback fallback if GPU target copy failed
     }
     std::vector<uint8_t> pixels((size_t)ow * oh * 4);
     if (sdlReadRenderPixels(ren_, nullptr, SDL_PIXELFORMAT_ABGR8888, pixels.data(), ow * 4) != 0) {

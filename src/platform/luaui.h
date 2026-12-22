@@ -141,6 +141,9 @@ public:
     // Attach a scene thumbnail (ABGR8888 pixels, w x h) to backlog line idx;
     // shown by insertLogPreviewLayer layers while hovering the backlog.
     void setLogThumbnail(int idx, int w, int h, const void *pixels);
+    // Attach an already-composed GPU thumbnail texture (ownership transfers to
+    // LuaUI) to backlog line idx; avoids CPU readback for hover previews.
+    void setLogThumbnailTexture(int idx, SDL_Texture *tex, int w, int h);
     // Voice file recorded for backlog line idx ("" when the line has no voice).
     std::string logVoiceAt(int idx) const;
     int logCount() const;

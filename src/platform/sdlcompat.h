@@ -92,6 +92,107 @@ static inline int sdlReadRenderPixels(SDL_Renderer *ren, const SDL_Rect *rect, S
     return 0;
 }
 
+// --- GPU render-target helpers ----------------------------------------------
+// Save/restore renderer state (current target, logical scale, viewport, clip)
+// around offscreen GPU copies, so snapshots never disturb the active frame.
+struct SdlRenderState
+{
+    SDL_Texture *target = nullptr;
+    float scaleX = 1.f, scaleY = 1.f;
+    SDL_Rect viewport{0, 0, 0, 0};
+    SDL_Rect clip{0, 0, 0, 0};
+    bool clipEnabled = false;
+    Uint8 drawR = 0, drawG = 0, drawB = 0, drawA = 255;
+};
+
+static inline void sdlPushRenderState(SDL_Renderer *ren, SdlRenderState *st)
+{
+    st->target = SDL_GetRenderTarget(ren);
+    SDL_GetRenderScale(ren, &st->scaleX, &st->scaleY);
+    st->viewport = SDL_Rect{0, 0, 0, 0};
+    SDL_GetRenderViewport(ren, &st->viewport);
+    st->clipEnabled = SDL_RenderClipEnabled(ren);
+    st->clip = SDL_Rect{0, 0, 0, 0};
+    if (st->clipEnabled) SDL_GetRenderClipRect(ren, &st->clip);
+    SDL_GetRenderDrawColor(ren, &st->drawR, &st->drawG, &st->drawB, &st->drawA);
+}
+
+static inline void sdlPopRenderState(SDL_Renderer *ren, const SdlRenderState *st)
+{
+    SDL_SetRenderTarget(ren, st->target);
+    SDL_SetRenderScale(ren, st->scaleX, st->scaleY);
+    if (st->viewport.w > 0 && st->viewport.h > 0) SDL_SetRenderViewport(ren, &st->viewport);
+    else SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, st->clipEnabled ? &st->clip : nullptr);
+    SDL_SetRenderDrawColor(ren, st->drawR, st->drawG, st->drawB, st->drawA);
+}
+
+// GPU-only copy: src texture -> dst render-target texture.  src is drawn with
+// blend mode NONE so pixels/alpha are copied verbatim; renderer state and the
+// source texture's blend mode are restored afterwards.
+static inline bool sdlGpuCopyTexture(SDL_Renderer *ren, SDL_Texture *src, SDL_Texture *dst,
+                                     const SDL_Rect *srcRect, const SDL_Rect *dstRect,
+                                     bool clearOpaque)
+{
+    if (!ren || !src || !dst) return false;
+    SdlRenderState st;
+    sdlPushRenderState(ren, &st);
+    SDL_BlendMode srcBlend = SDL_BLENDMODE_NONE;
+    SDL_GetTextureBlendMode(src, &srcBlend);
+    SDL_ScaleMode srcScale = SDL_SCALEMODE_LINEAR;
+    SDL_GetTextureScaleMode(src, &srcScale);
+    if (!SDL_SetRenderTarget(ren, dst)) {
+        sdlPopRenderState(ren, &st);
+        return false;
+    }
+    SDL_SetRenderScale(ren, 1.f, 1.f);
+    SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, nullptr);
+    if (clearOpaque) {
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+        SDL_RenderClear(ren);
+    }
+    SDL_SetTextureBlendMode(src, SDL_BLENDMODE_NONE);
+    SDL_SetTextureScaleMode(src, SDL_SCALEMODE_LINEAR);
+    float dw = 0.f, dh = 0.f;
+    SDL_GetTextureSize(dst, &dw, &dh);
+    SDL_FRect fd{0.f, 0.f, dw, dh};
+    if (dstRect) fd = SDL_FRect{(float)dstRect->x, (float)dstRect->y,
+                                (float)dstRect->w, (float)dstRect->h};
+    SDL_FRect fs{0.f, 0.f, 0.f, 0.f};
+    const SDL_FRect *ps = nullptr;
+    if (srcRect) {
+        fs = SDL_FRect{(float)srcRect->x, (float)srcRect->y,
+                       (float)srcRect->w, (float)srcRect->h};
+        ps = &fs;
+    }
+    SDL_RenderTexture(ren, src, ps, &fd);
+    SDL_SetTextureScaleMode(src, srcScale);
+    SDL_SetTextureBlendMode(src, srcBlend);
+    sdlPopRenderState(ren, &st);
+    return true;
+}
+
+// Read a render-target texture back into a CPU buffer (small tiles / file
+// export only).  Restores renderer state afterwards.
+static inline int sdlReadTexturePixels(SDL_Renderer *ren, SDL_Texture *tex, SDL_PixelFormat format,
+                                       void *pixels, int pitch)
+{
+    if (!ren || !tex) return -1;
+    SdlRenderState st;
+    sdlPushRenderState(ren, &st);
+    if (!SDL_SetRenderTarget(ren, tex)) {
+        sdlPopRenderState(ren, &st);
+        return -1;
+    }
+    SDL_SetRenderScale(ren, 1.f, 1.f);
+    SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, nullptr);
+    int rc = sdlReadRenderPixels(ren, nullptr, format, pixels, pitch);
+    sdlPopRenderState(ren, &st);
+    return rc;
+}
+
 // --- surfaces ---------------------------------------------------------------
 static inline SDL_Surface *SDL_CreateRGBSurfaceWithFormat(Uint32 flags, int w, int h, int depth, SDL_PixelFormat format)
 {
