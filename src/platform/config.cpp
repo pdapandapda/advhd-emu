@@ -39,13 +39,21 @@ bool ensureDir(const std::string &path)
     if (path[0] == '/') {
         cur = "/";
         i = 1;
+    } else {
+        // libnx fsdev path such as "sdmc:/switch/...": the device root itself
+        // cannot be created, start creating below it.
+        size_t colon = path.find(':');
+        if (colon != std::string::npos && colon + 1 < path.size() && path[colon + 1] == '/') {
+            cur = path.substr(0, colon + 2);
+            i = colon + 2;
+        }
     }
     while (i <= path.size()) {
         size_t j = path.find('/', i);
         std::string part = path.substr(i, j == std::string::npos ? std::string::npos : j - i);
         if (!part.empty()) {
             if (cur.empty()) cur = part;
-            else if (cur == "/") cur += part;
+            else if (cur.back() == '/') cur += part;
             else cur += "/" + part;
             if (mkdir(cur.c_str(), 0755) != 0) {
                 struct stat st;
@@ -78,6 +86,9 @@ std::string resolveDataDir(const std::string &gameDir, const std::string &overri
         }
     }
     std::string base;
+#ifdef __SWITCH__
+    base = "sdmc:/switch/advhd-emu/data";
+#else
     const char *xdg = getenv("XDG_DATA_HOME");
     if (xdg && *xdg) {
         base = xdg;
@@ -85,6 +96,7 @@ std::string resolveDataDir(const std::string &gameDir, const std::string &overri
         const char *home = getenv("HOME");
         base = std::string(home && *home ? home : ".") + "/.local/share";
     }
+#endif
     std::string name = gameDir;
     while (!name.empty() && name.back() == '/') name.pop_back();
     size_t sl = name.find_last_of('/');
@@ -126,8 +138,36 @@ bool writeWholeFile(const std::string &path, const std::string &data)
     FILE *f = fopen(path.c_str(), "wb");
     if (!f) return false;
     size_t wr = data.empty() ? 0 : fwrite(data.data(), 1, data.size(), f);
-    fclose(f);
-    return wr == data.size();
+    bool ok = wr == data.size();
+    if (fflush(f) != 0) ok = false;
+#ifdef __SWITCH__
+    // libnx fclose() flushes its fsdev buffer; fsync() makes sure the SD card
+    // write actually completed before we report success.
+    if (fsync(fileno(f)) != 0) ok = false;
+#endif
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+bool replaceWholeFile(const std::string &path, const std::string &data)
+{
+    std::string tmp = path + ".tmp";
+    if (!writeWholeFile(tmp, data)) {
+        remove(tmp.c_str());
+        return false;
+    }
+#ifdef __SWITCH__
+    // Horizon fsFsRenameFile fails when the destination exists; remove first
+    // and fall back to a direct overwrite if rename still does not go through.
+    remove(path.c_str());
+    if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    remove(tmp.c_str());
+    return writeWholeFile(path, data);
+#else
+    if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    remove(tmp.c_str());
+    return false;
+#endif
 }
 
 bool copyFile(const std::string &src, const std::string &dst)

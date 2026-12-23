@@ -55,6 +55,9 @@ std::string selectSavePath(const std::string &dataDir);
 
 bool readWholeFile(const std::string &path, std::string &out);
 bool writeWholeFile(const std::string &path, const std::string &data);
+// tmp 文件 + rename 覆盖；Switch 上先 remove 目标（Horizon 不允许 rename 覆盖），
+// 失败时退回直接覆盖写入。
+bool replaceWholeFile(const std::string &path, const std::string &data);
 bool copyFile(const std::string &src, const std::string &dst);
 bool fileExists(const std::string &path);
 long long fileMTime(const std::string &path);

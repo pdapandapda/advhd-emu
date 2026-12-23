@@ -34,8 +34,21 @@ extern "C" void userAppInit(void)
 {
     socketInitializeDefault();
     nxlinkStdio();
+    hidInitializeTouchScreen();
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+}
+
+// NWindow / EGL surface 必须匹配主机操作模式：掌机 1280x720，TV 1920x1080。
+static void switchNativeSize(int &w, int &h)
+{
+    if (appletGetOperationMode() == AppletOperationMode_Handheld) {
+        w = 1280;
+        h = 720;
+    } else {
+        w = 1920;
+        h = 1080;
+    }
 }
 #endif
 
@@ -185,6 +198,16 @@ private:
     double mouseDownTime_ = 0;
     float mouseX_ = 0, mouseY_ = 0;
     bool mouseDown_ = false;
+
+#ifdef __SWITCH__
+    int switchMode_ = -1;
+    Uint32 touchFingerId_ = 0;
+    bool touchActive_ = false;
+    bool touchWaitRelease_ = false;
+    float touchLastNx_ = 0.f, touchLastNy_ = 0.f;
+    void syncSwitchWindowSize();
+    void pumpSwitchTouch();
+#endif
 
     // fonts
     TTF_Font *fontBody_ = nullptr;
@@ -533,6 +556,14 @@ bool Host::init()
     // only when the window already has that flag (otherwise it resets to ES 2).
     // Fall back to a plain window when the video driver has no GL support.
     {
+#ifdef __SWITCH__
+        // 触摸由 pumpSwitchTouch() 原生转成鼠标事件，关闭 SDL 自己的合成避免双触发；
+        // 窗口尺寸固定为当前操作模式分辨率（忽略 --width/--height 与 config 保存值）。
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+        switchNativeSize(opts_.width, opts_.height);
+        fprintf(stderr, "[ui] Switch native window %dx%d (operation mode=%d)\n",
+                opts_.width, opts_.height, (int)appletGetOperationMode());
+#endif
         SDL_WindowFlags wflags = SDL_WINDOW_RESIZABLE;
         if (req != "software") {
             win_ = SDL_CreateWindow("AdvHD Emulator", opts_.width, opts_.height, wflags | SDL_WINDOW_OPENGL);
@@ -1693,7 +1724,12 @@ void Host::computePresentRect(int ow, int oh, SDL_Rect &dst) const
     if (ow <= 0 || oh <= 0) { dst = SDL_Rect{0, 0, 0, 0}; return; }
     // 宽屏模式 only applies to borderless fullscreen ([无边框窗口]); windowed
     // mode always scales the frame uniformly to the window (letterboxed).
+#ifdef __SWITCH__
+    // 主机屏幕固定为操作模式分辨率：始终等比适配，避免裁剪。
+    int mode = 0;
+#else
     int mode = cfg_.fullscreen ? aspectMode_ : 0;
+#endif
     if (mode == 1) {
         // 全尺寸: stretch the 1920x1080 frame to the whole window
         dst = SDL_Rect{0, 0, ow, oh};
@@ -1764,9 +1800,126 @@ void Host::notifyScreenChanged()
     if (!luaUi_.ok()) logf("lua", "aspectChangeNotification error: %s", luaUi_.lastError().c_str());
 }
 
+#ifdef __SWITCH__
+void Host::syncSwitchWindowSize()
+{
+    if (!win_) return;
+    int nw = 1280, nh = 720;
+    switchNativeSize(nw, nh);
+    const int mode = (int)appletGetOperationMode();
+    if (mode != switchMode_) {
+        switchMode_ = mode;
+        logf("ui", "Switch operation mode=%d native=%dx%d", mode, nw, nh);
+    }
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(win_, &ww, &wh);
+    if (ww == nw && wh == nh) return;
+    SDL_SetWindowSize(win_, nw, nh);
+    lastOutW_ = lastOutH_ = 0;
+    logf("ui", "Switch window %dx%d -> %dx%d", ww, wh, nw, nh);
+    notifyScreenChanged();
+}
+
+void Host::pumpSwitchTouch()
+{
+    if (!win_) return;
+    HidTouchScreenState state = {};
+    hidGetTouchScreenStates(&state, 1);
+    const int count = state.count;
+
+    auto clampPx = [&](float nx, float ny, int &px, int &py) {
+        int ww = 1280, wh = 720;
+        SDL_GetWindowSize(win_, &ww, &wh);
+        if (ww <= 0) ww = 1280;
+        if (wh <= 0) wh = 720;
+        px = std::max(0, std::min(ww - 1, (int)std::lround(nx * (float)ww)));
+        py = std::max(0, std::min(wh - 1, (int)std::lround(ny * (float)wh)));
+    };
+    auto sendMotion = [&](int px, int py, Uint32 stateMask) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = SDL_EVENT_MOUSE_MOTION;
+        ev.motion.windowID = SDL_GetWindowID(win_);
+        ev.motion.which = 0;
+        ev.motion.state = stateMask;
+        ev.motion.x = (float)px;
+        ev.motion.y = (float)py;
+        handleEvent(ev);
+    };
+    auto sendButton = [&](bool down, int px, int py) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        ev.button.windowID = SDL_GetWindowID(win_);
+        ev.button.which = 0;
+        ev.button.button = SDL_BUTTON_LEFT;
+        ev.button.down = down;
+        ev.button.clicks = 1;
+        ev.button.x = (float)px;
+        ev.button.y = (float)py;
+        handleEvent(ev);
+    };
+    auto releaseTouch = [&]() {
+        int px = 0, py = 0;
+        clampPx(touchLastNx_, touchLastNy_, px, py);
+        sendMotion(px, py, 0);
+        sendButton(false, px, py);
+        touchActive_ = false;
+        logf("ui", "Switch touch up (%d,%d)", px, py);
+    };
+
+    const HidTouchState *h = nullptr;
+    if (touchActive_) {
+        for (int i = 0; i < count; ++i) {
+            if (state.touches[i].finger_id == touchFingerId_) { h = &state.touches[i]; break; }
+        }
+        if (!h) {
+            releaseTouch();
+            touchWaitRelease_ = count > 0;
+            return;
+        }
+    } else {
+        if (count <= 0) {
+            touchWaitRelease_ = false;
+            return;
+        }
+        if (touchWaitRelease_) return;
+        h = &state.touches[0];
+        touchFingerId_ = h->finger_id;
+    }
+
+    // 触摸面板固定 1280x720，映射到当前窗口/输出矩形。
+    float nx = std::max(0.0f, std::min(1.0f, (float)h->x / 1280.0f));
+    float ny = std::max(0.0f, std::min(1.0f, (float)h->y / 720.0f));
+    int px = 0, py = 0;
+    clampPx(nx, ny, px, py);
+    if (!touchActive_) {
+        touchActive_ = true;
+        touchLastNx_ = nx;
+        touchLastNy_ = ny;
+        sendMotion(px, py, 0);
+        sendButton(true, px, py);
+        logf("ui", "Switch touch down (%d,%d)", px, py);
+    } else if (nx != touchLastNx_ || ny != touchLastNy_) {
+        touchLastNx_ = nx;
+        touchLastNy_ = ny;
+        sendMotion(px, py, SDL_BUTTON_LMASK);
+    }
+}
+#endif
+
 void Host::applyWindowSize(int w, int h)
 {
     if (!win_) return;
+#ifdef __SWITCH__
+    // 主机屏幕固定为操作模式分辨率，脚本请求的窗口尺寸只影响逻辑画布缩放。
+    switchNativeSize(w, h);
+    SDL_SetWindowSize(win_, w, h);
+    lastOutW_ = lastOutH_ = 0;
+    logf("ui", "Switch window size -> %dx%d", w, h);
+    notifyScreenChanged();
+    return;
+#endif
     if (cfg_.fullscreen) return; // game size is for windowed mode only
     // clamp to the usable display area keeping the 16:9 ratio ("如果屏幕尺寸
     // 未达到规定要求，将自动调整为最接近的尺寸")
@@ -4347,6 +4500,10 @@ int Host::run()
 {
     double last = nowSec();
     while (running_) {
+#ifdef __SWITCH__
+        pumpSwitchTouch();
+        syncSwitchWindowSize();
+#endif
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) handleEvent(ev);
 
