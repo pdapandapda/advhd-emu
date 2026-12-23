@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -25,6 +26,7 @@ public:
     ArcArchive &operator=(const ArcArchive &) = delete;
 
     bool open(const std::string &path);
+    bool readEntry(const ArcEntry &e, std::vector<uint8_t> &out) const;
     const ArcEntry *find(const std::string &lowerName) const;
     const uint8_t *data() const { return data_; }
     size_t dataSize() const { return size_; }
@@ -37,6 +39,7 @@ private:
     std::string path_;
     std::string baseName_;
     uint8_t *data_ = nullptr;
+    FILE *fp_ = nullptr;
     size_t size_ = 0;
     std::vector<ArcEntry> entries_;
     std::unordered_map<std::string, size_t> index_;

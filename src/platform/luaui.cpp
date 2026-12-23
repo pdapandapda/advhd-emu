@@ -4909,6 +4909,8 @@ bool LuaUI::init(ResourceManager &res, const std::string &gameDir, const std::st
 
     // pick CJK font
     const char *fontCandidates[] = {
+        "romfs:/DroidSansFallback.ttf",
+        "sdmc:/switch/vnrun/DroidSansFallback.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",

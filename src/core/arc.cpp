@@ -9,7 +9,13 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#ifndef __SWITCH__
 #include <sys/mman.h>
+#else
+#ifndef MAP_FAILED
+#define MAP_FAILED ((void *) -1)
+#endif
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,7 +24,12 @@
 // ---------------------------------------------------------------------------
 ArcArchive::~ArcArchive()
 {
+#ifdef __SWITCH__
+    if (fp_) std::fclose(fp_);
+    fp_ = nullptr;
+#else
     if (data_ && data_ != MAP_FAILED) munmap(data_, size_);
+#endif
 }
 
 bool ArcArchive::open(const std::string &path)
@@ -27,6 +38,41 @@ bool ArcArchive::open(const std::string &path)
     size_t slash = path.find_last_of('/');
     baseName_ = lowerAscii(slash == std::string::npos ? path : path.substr(slash + 1));
 
+    uint32_t count = 0;
+    uint32_t indexSize = 0;
+    uint64_t dataStart = 0;
+    std::vector<uint8_t> indexBytes;
+    const uint8_t *idx = nullptr;
+
+#ifdef __SWITCH__
+    // newlib has no mmap(): read only header + index and keep the file open so
+    // multi-hundred-MB voice/bgm archives are not loaded into RAM up front.
+    FILE *fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    std::setvbuf(fp, nullptr, _IOFBF, 64 * 1024);
+    if (std::fseek(fp, 0, SEEK_END) != 0) { std::fclose(fp); return false; }
+    long fsz = std::ftell(fp);
+    if (fsz < 8 || std::fseek(fp, 0, SEEK_SET) != 0) { std::fclose(fp); return false; }
+    size_ = (size_t)fsz;
+    uint8_t hdr[8] = {};
+    if (std::fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { std::fclose(fp); return false; }
+    memcpy(&count, hdr, 4);
+    memcpy(&indexSize, hdr + 4, 4);
+    dataStart = 8ull + indexSize;
+    if (dataStart > size_ || count > 1000000) {
+        logf("arc", "%s: not an AdvHD ARC (count=%u index=%u)", path.c_str(), count, indexSize);
+        std::fclose(fp);
+        return false;
+    }
+    indexBytes.resize(indexSize);
+    if (indexSize && std::fread(indexBytes.data(), 1, indexSize, fp) != indexSize) {
+        logf("arc", "%s: failed to read index", path.c_str());
+        std::fclose(fp);
+        return false;
+    }
+    fp_ = fp;
+    idx = indexBytes.data();
+#else
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
@@ -42,34 +88,40 @@ bool ArcArchive::open(const std::string &path)
         return false;
     }
     data_ = (uint8_t *)p;
-
-    auto rd32 = [&](size_t off) -> uint32_t {
+    auto rd32Header = [&](size_t off) -> uint32_t {
         uint32_t v;
         memcpy(&v, data_ + off, 4);
         return v;
     };
-
-    uint32_t count = rd32(0);
-    uint32_t indexSize = rd32(4);
-    uint64_t dataStart = 8ull + indexSize;
+    count = rd32Header(0);
+    indexSize = rd32Header(4);
+    dataStart = 8ull + indexSize;
     if (dataStart > size_ || count > 1000000) {
         logf("arc", "%s: not an AdvHD ARC (count=%u index=%u)", path.c_str(), count, indexSize);
         return false;
     }
+    idx = data_ + 8;
+#endif
+
+    auto rd32 = [&](size_t off) -> uint32_t {
+        uint32_t v;
+        memcpy(&v, idx + off, 4);
+        return v;
+    };
 
     entries_.reserve(count);
-    size_t off = 8;
+    size_t off = 0;
     bool ok = true;
     for (uint32_t i = 0; i < count; ++i) {
-        if (off + 8 > dataStart) { ok = false; break; }
+        if (off + 8 > indexSize) { ok = false; break; }
         uint32_t size = rd32(off);
         uint32_t rel = rd32(off + 4);
         off += 8;
         // UTF-16LE name terminated by 00 00
         size_t s = off;
-        while (off + 2 <= dataStart && !(data_[off] == 0 && data_[off + 1] == 0)) off += 2;
-        if (off + 2 > dataStart) { ok = false; break; }
-        std::string name = lowerAscii(utf16leToUtf8(data_ + s, off - s));
+        while (off + 2 <= indexSize && !(idx[off] == 0 && idx[off + 1] == 0)) off += 2;
+        if (off + 2 > indexSize) { ok = false; break; }
+        std::string name = lowerAscii(utf16leToUtf8(idx + s, off - s));
         off += 2;
 
         ArcEntry e;
@@ -90,6 +142,23 @@ bool ArcArchive::open(const std::string &path)
         if (entries_[i].size > 0 || true) index_.emplace(entries_[i].name, i);
     }
     return true;
+}
+
+bool ArcArchive::readEntry(const ArcEntry &e, std::vector<uint8_t> &out) const
+{
+    if (e.size == 0) { out.clear(); return true; }
+#ifdef __SWITCH__
+    if (!fp_) { out.clear(); return false; }
+    if (std::fseek(fp_, (long)e.offset, SEEK_SET) != 0) { out.clear(); return false; }
+    out.resize(e.size);
+    if (std::fread(out.data(), 1, out.size(), fp_) != out.size()) { out.clear(); return false; }
+    return true;
+#else
+    if (!data_ || e.offset + e.size > size_) { out.clear(); return false; }
+    const uint8_t *p = data_ + e.offset;
+    out.assign(p, p + e.size);
+    return true;
+#endif
 }
 
 const ArcEntry *ArcArchive::find(const std::string &lowerName) const
@@ -420,9 +489,7 @@ bool ResourceManager::read(const std::string &name, ResKind kind, std::vector<ui
     const ArcArchive *a = nullptr;
     const ArcEntry *e = nullptr;
     if (locate(name, kind, a, e)) {
-        const uint8_t *p = a->data() + e->offset;
-        out.assign(p, p + e->size);
-        return true;
+        return a->readEntry(*e, out);
     }
     // last resort: plain file inside the game directory (e.g. ED.dat)
     std::string direct = gameDir_ + "/" + name;
@@ -454,9 +521,7 @@ bool ResourceManager::readFromArchive(const std::string &arcName, const std::str
         if (a) {
             const ArcEntry *e = a->find(lowerAscii(name));
             if (e) {
-                const uint8_t *p = a->data() + e->offset;
-                out.assign(p, p + e->size);
-                return true;
+                return a->readEntry(*e, out);
             }
         }
     }
@@ -497,8 +562,7 @@ bool ResourceManager::readScript(const std::string &name, std::vector<uint8_t> &
     const ArcArchive *a = nullptr;
     const ArcEntry *e = nullptr;
     if (!locate(lname, ResKind::Script, a, e)) return false;
-    const uint8_t *p = a->data() + e->offset;
-    out.assign(p, p + e->size);
+    if (!a->readEntry(*e, out)) return false;
     // undo ROR2 obfuscation
     for (auto &b : out) b = (uint8_t)((b >> 2) | (b << 6));
     if (sourceArc) *sourceArc = a->baseName();

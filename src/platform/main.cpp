@@ -27,6 +27,18 @@
 #include <unistd.h>
 #include <dirent.h>
 
+#ifdef __SWITCH__
+#include <switch.h>
+// libnx 新进程入口钩子：把 stdout/stderr 重定向到 nxlink -s 的日志服务器。
+extern "C" void userAppInit(void)
+{
+    socketInitializeDefault();
+    nxlinkStdio();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+}
+#endif
+
 namespace {
 
 const int SCREEN_W = 1920;
@@ -661,6 +673,8 @@ bool Host::init()
         return false;
     }
     const char *fontCandidates[] = {
+        "romfs:/DroidSansFallback.ttf",
+        "sdmc:/switch/vnrun/DroidSansFallback.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -4895,6 +4909,14 @@ void printUsage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+#ifdef __SWITCH__
+    // 挂载 NRO 内置 RomFS（DroidSansFallback.ttf），否则 main/luaui 里的
+    // romfs:/ 字体候选全部失败，会报 no CJK font found 并黑屏退出。
+    Result rRomfs = romfsInit();
+    std::atexit([]() { romfsExit(); });
+    if (R_FAILED(rRomfs))
+        fprintf(stderr, "[nx] romfsInit failed: 0x%08x\n", rRomfs);
+#endif
     Options o;
     const char *envGame = getenv("ADVHD_GAME");
     if (envGame) o.gameDir = envGame;
@@ -4903,7 +4925,12 @@ int main(int argc, char **argv)
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--game") o.gameDir = next();
-        else if (!a.empty() && a[0] != '-' && o.gameDir.empty()) o.gameDir = a;
+        // nxlink/HBL 会按空格拆分 --args，不识别引号；路径含空格时把后续裸 token
+        // 用空格拼回 gameDir（选项参数已在各自分支里被 next() 消费，不会走到这里）。
+        else if (!a.empty() && a[0] != '-') {
+            if (o.gameDir.empty()) o.gameDir = a;
+            else o.gameDir += " " + a;
+        }
         else if (a == "--script") o.script = next();
         else if (a == "--dump-script") o.dumpScript = next();
         else if (a == "--shots") o.shotsDir = next();
@@ -4962,6 +4989,15 @@ int main(int argc, char **argv)
         return 1;
     }
     if (o.gameDir.back() == '/') o.gameDir.pop_back();
+
+    // 也允许直接把单个 .arc 文件路径传进来（如 .../Rio.arc）：取其所在目录作为 gameDir。
+    struct stat gst{};
+    if (stat(o.gameDir.c_str(), &gst) == 0 && !S_ISDIR(gst.st_mode)) {
+        const size_t slash = o.gameDir.find_last_of("/\\");
+        if (slash == std::string::npos) o.gameDir = ".";
+        else if (slash == 0) o.gameDir = "/";
+        else o.gameDir = o.gameDir.substr(0, slash);
+    }
 
     Game game;
     if (!game.init(o.gameDir)) {
