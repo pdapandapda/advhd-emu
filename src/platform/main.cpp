@@ -44,6 +44,17 @@ extern "C" void userAppExit(void)
     socketExit();
     if (g_vn_romfs_ok) { romfsExit(); g_vn_romfs_ok = 0; }
 }
+extern "C" void __appExit(void)
+{
+    if (g_vn_romfs_ok) { romfsExit(); g_vn_romfs_ok = 0; }
+    fsdevUnmountAll();
+    fsExit();
+    timeExit();
+    hidExit();
+    appletExit();
+    smExit();
+    socketExit();
+}
 
 /* Return to the vnrun frontend after the game exits: hbmenu's loader chain-
    loads whatever envSetNextLoad() names once the current NRO ends. */
@@ -5539,10 +5550,9 @@ int main(int argc, char **argv)
     int rc = host.run();
     logf("host", "done: %zu instructions executed", game.instructionCount());
 #ifdef __SWITCH__
-    /* Return to vnrun and terminate through libnx without running the SDL /
-       audio / resource teardown destructors (fragile during applet exit). */
+    /* Point the loader at vnrun, then let the normal Host destructor run the
+       full SDL / audio / GL teardown before returning from main. */
     vn_switch_return_to_frontend(argc > 0 ? argv[0] : nullptr);
-    _exit(0);
 #endif
     return rc;
 }
