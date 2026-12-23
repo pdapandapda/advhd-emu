@@ -5295,9 +5295,36 @@ void printUsage(const char *argv0)
 
 } // namespace
 
+static int argv0_has_debug_tag(const char *a0)
+{
+    if (!a0) return 0;
+    const char *b = a0;
+    for (const char *p = a0; *p; ++p)
+        if (*p == '/' || *p == '\\') b = p + 1;
+    for (const char *p = b; *p; ++p) {
+        const char *q = p, *d = "debug";
+        while (*q && *d) {
+            char c = *q;
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (c != *d) break;
+            q++; d++;
+        }
+        if (!*d) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
 #ifdef __SWITCH__
+    /* NRO 文件名带 debug 后缀（advhd-debug.nro）时开启全部诊断日志，
+       普通 advhd.nro 保持安静（g_logLevel=0，仅错误）。 */
+    {
+        int dbg = argv0_has_debug_tag(argc > 0 ? argv[0] : NULL);
+        const char *ev = getenv("VN_DEBUG");
+        if (ev && *ev && atoi(ev)) dbg = 1;
+        setenv("VN_DEBUG", dbg ? "1" : "0", 1);
+    }
     // 挂载 NRO 内置 RomFS（DroidSansFallback.ttf），否则 main/luaui 里的
     // romfs:/ 字体候选全部失败，会报 no CJK font found 并黑屏退出。
     Result rRomfs = romfsInit();
