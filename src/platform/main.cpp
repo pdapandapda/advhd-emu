@@ -50,6 +50,125 @@ static void switchNativeSize(int &w, int &h)
         h = 1080;
     }
 }
+
+// ---- 摇杆模拟鼠标光标 + 手柄按键（与 krkr 同款方案） ---------------------
+// 左摇杆 0.55 屏/秒（径向 15% 死区、单帧上限 0.015），右摇杆上下滚轮（110ms/格）；
+// A=左键，B=右键，Y=Ctrl（跳过）；首次大幅推杆后显示光标，触摸接管后隐藏。
+static PadState g_pad_state;
+static int g_pad_inited = 0;
+static float g_pad_cx = 0.5f, g_pad_cy = 0.5f;
+static int g_pad_visible = 0, g_pad_armed = 1;
+static int g_pad_left_down = 0, g_pad_right_down = 0;
+static Uint64 g_pad_last_ms = 0, g_pad_last_scroll = 0;
+static void sw_pad_deadzone(Sint16 rx, Sint16 ry, float &ox, float &oy) {
+    const float dz = 0.15f;
+    float x = (float)rx / 32767.0f, y = (float)ry / 32767.0f;
+    float mag = std::sqrt(x * x + y * y);
+    if (mag <= dz) { ox = oy = 0.0f; return; }
+    if (mag > 1.0f) { x /= mag; y /= mag; mag = 1.0f; }
+    float k = ((mag - dz) / (1.0f - dz)) / mag;
+    ox = x * k; oy = y * k;
+}
+static void sw_pad_motion(SDL_Window *win) {
+    if (!win) return;
+    int ww = 1280, wh = 720;
+    SDL_GetWindowSize(win, &ww, &wh);
+    SDL_Event ev; SDL_zero(ev);
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.windowID = SDL_GetWindowID(win);
+    ev.motion.x = g_pad_cx * (float)(ww > 0 ? ww - 1 : 0);
+    ev.motion.y = g_pad_cy * (float)(wh > 0 ? wh - 1 : 0);
+    ev.motion.state = (g_pad_left_down ? SDL_BUTTON_LMASK : 0) | (g_pad_right_down ? SDL_BUTTON_RMASK : 0);
+    SDL_PushEvent(&ev);
+}
+static void sw_pad_button(SDL_Window *win, int button, int down) {
+    if (!win) return;
+    sw_pad_motion(win);
+    int ww = 1280, wh = 720;
+    SDL_GetWindowSize(win, &ww, &wh);
+    SDL_Event ev; SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.windowID = SDL_GetWindowID(win);
+    ev.button.button = (Uint8)button;
+    ev.button.down = down ? true : false;
+    ev.button.clicks = 1;
+    ev.button.x = g_pad_cx * (float)(ww > 0 ? ww - 1 : 0);
+    ev.button.y = g_pad_cy * (float)(wh > 0 ? wh - 1 : 0);
+    SDL_PushEvent(&ev);
+}
+static void sw_pad_key(SDL_Keycode key, SDL_Scancode sc, int down) {
+    SDL_Event ev; SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    ev.key.key = key;
+    ev.key.scancode = sc;
+    ev.key.down = down ? true : false;
+    ev.key.mod = down ? SDL_KMOD_LCTRL : 0;
+    SDL_PushEvent(&ev);
+}
+static void sw_pad_hide_cursor(void) { g_pad_visible = 0; g_pad_armed = 0; }
+static void sw_pad_poll(SDL_Window *win) {
+    if (!win) return;
+    if (!g_pad_inited) {
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        padInitializeDefault(&g_pad_state);
+        g_pad_inited = 1;
+    }
+    padUpdate(&g_pad_state);
+    if (!padIsConnected(&g_pad_state)) return;
+    HidAnalogStickState L = padGetStickPos(&g_pad_state, 0);
+    HidAnalogStickState R = padGetStickPos(&g_pad_state, 1);
+    float lx = 0, ly = 0, rx = 0, ry = 0;
+    sw_pad_deadzone((Sint16)L.x, (Sint16)L.y, lx, ly);
+    sw_pad_deadzone((Sint16)R.x, (Sint16)R.y, rx, ry);
+    ly = -ly; ry = -ry; // 摇杆 Y 向上为正 -> 屏幕向下为正
+    float mag = std::sqrt(lx * lx + ly * ly);
+    if (g_pad_armed) { if (mag > 0.0f) g_pad_visible = 1; }
+    else if (mag > 0.5f) { g_pad_armed = 1; g_pad_visible = 1; }
+
+    Uint64 now = SDL_GetTicks();
+    if (g_pad_last_ms == 0) g_pad_last_ms = now;
+    float dt = (float)(now - g_pad_last_ms) / 1000.0f;
+    g_pad_last_ms = now;
+    if (dt > 0.033f) dt = 0.033f;
+    if (!g_pad_left_down && !g_pad_right_down && g_pad_visible && (lx != 0 || ly != 0)) {
+        float dx = lx * 0.55f * dt, dy = ly * 0.55f * dt;
+        float sm = std::sqrt(dx * dx + dy * dy);
+        if (sm > 0.015f) { dx *= 0.015f / sm; dy *= 0.015f / sm; }
+        float nx = std::max(0.0f, std::min(1.0f, g_pad_cx + dx));
+        float ny = std::max(0.0f, std::min(1.0f, g_pad_cy + dy));
+        if ((nx - g_pad_cx) * (nx - g_pad_cx) + (ny - g_pad_cy) * (ny - g_pad_cy) >= 0.002f * 0.002f) {
+            g_pad_cx = nx; g_pad_cy = ny;
+            sw_pad_motion(win);
+        }
+    }
+    if (ry != 0.0f && now - g_pad_last_scroll >= 110) {
+        int dy = ry < 0.0f ? 1 : -1;
+        int ww = 1280, wh = 720;
+        SDL_GetWindowSize(win, &ww, &wh);
+        SDL_Event ev; SDL_zero(ev);
+        ev.type = SDL_EVENT_MOUSE_WHEEL;
+        ev.wheel.windowID = SDL_GetWindowID(win);
+        ev.wheel.y = (float)dy;
+        ev.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+        ev.wheel.mouse_x = g_pad_cx * (float)(ww > 0 ? ww - 1 : 0);
+        ev.wheel.mouse_y = g_pad_cy * (float)(wh > 0 ? wh - 1 : 0);
+        SDL_PushEvent(&ev);
+        g_pad_last_scroll = now;
+    }
+
+    Uint64 bd = padGetButtonsDown(&g_pad_state), bu = padGetButtonsUp(&g_pad_state);
+    if ((bd | bu) & (HidNpadButton_A | HidNpadButton_B)) {
+        if (bd & (HidNpadButton_A | HidNpadButton_B)) { g_pad_armed = 1; g_pad_visible = 1; }
+        if (g_pad_visible) {
+            if (bd & HidNpadButton_A) { g_pad_left_down = 1; sw_pad_button(win, SDL_BUTTON_LEFT, 1); }
+            if (bu & HidNpadButton_A) { g_pad_left_down = 0; sw_pad_button(win, SDL_BUTTON_LEFT, 0); }
+            if (bd & HidNpadButton_B) { g_pad_right_down = 1; sw_pad_button(win, SDL_BUTTON_RIGHT, 1); }
+            if (bu & HidNpadButton_B) { g_pad_right_down = 0; sw_pad_button(win, SDL_BUTTON_RIGHT, 0); }
+        }
+    }
+    if (bd & HidNpadButton_Y) sw_pad_key(SDLK_LCTRL, SDL_SCANCODE_LCTRL, 1);
+    if (bu & HidNpadButton_Y) sw_pad_key(SDLK_LCTRL, SDL_SCANCODE_LCTRL, 0);
+}
 #endif
 
 namespace {
@@ -1897,6 +2016,7 @@ void Host::pumpSwitchTouch()
         touchActive_ = true;
         touchLastNx_ = nx;
         touchLastNy_ = ny;
+        sw_pad_hide_cursor();
         sendMotion(px, py, 0);
         sendButton(true, px, py);
         logf("ui", "Switch touch down (%d,%d)", px, py);
@@ -4503,6 +4623,7 @@ int Host::run()
 #ifdef __SWITCH__
         pumpSwitchTouch();
         syncSwitchWindowSize();
+        sw_pad_poll(win_);
 #endif
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) handleEvent(ev);
