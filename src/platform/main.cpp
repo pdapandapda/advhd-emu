@@ -5369,7 +5369,16 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "unknown option: %s\n", a.c_str()); printUsage(argv[0]); return 1; }
     }
 
-    g_logLevel = o.verbose ? 2 : 1;
+    /* VN_DEBUG exported by vnrun: 1 = all diagnostics (vnrun-debug), 0 = quiet
+       (clean vnrun).  Standalone runs without it keep the previous default. */
+    {
+        const char *vnd = getenv("VN_DEBUG");
+        if (vnd && *vnd) {
+            if (atoi(vnd) != 0) o.verbose = true;
+            else if (!o.verbose) { g_logLevel = 0; }
+        }
+    }
+    g_logLevel = o.verbose ? 2 : g_logLevel;
 
     if (o.gameDir.empty()) {
         fprintf(stderr, "please specify <gameDir>\n");
