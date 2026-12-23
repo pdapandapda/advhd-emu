@@ -71,9 +71,13 @@ static void vn_switch_return_to_frontend(const char *self_path) {
         if (strstr(b, "debug")) want_debug = 1;
     }
     static const char *const names[4] = {
-        "vnrun_switch.nro", "vnrun-debug.nro",
-        "vnrun_switch-debug.nro", "vnrun.nro"
+        "vnrun.nro", "vnrun-debug.nro",
+        "vnrun_switch.nro", "vnrun_switch-debug.nro"
     };
+    /* debug kernels prefer the debug frontend, normal kernels prefer vnrun.nro */
+    static const int order_norm[4] = { 0, 1, 2, 3 };
+    static const int order_dbg[4] = { 1, 0, 3, 2 };
+    const int *ord = want_debug ? order_dbg : order_norm;
     char cand[800];
     char updir[720];
     char front[800];
@@ -84,15 +88,13 @@ static void vn_switch_return_to_frontend(const char *self_path) {
         const char *d = pass == 0 ? dir : (pass == 1 ? updir : "sdmc:/switch/vnrun");
         if (pass == 2) d = "sdmc:/switch/vnrun";
         if (!d || !d[0]) continue;
-        for (int i = 0; i < 4; ++i) {
-            int idx = i;
-            if (want_debug && i < 2) idx = 1 - i; /* prefer debug frontend for a debug kernel */
-            snprintf(cand, sizeof(cand), "%s/%s", d, names[idx]);
+        for (int i = 0; i < 4 && !front[0]; ++i) {
+            snprintf(cand, sizeof(cand), "%s/%s", d, names[ord[i]]);
             if (vn_file_is_regular(cand)) { snprintf(front, sizeof(front), "%s", cand); break; }
         }
     }
     if (!front[0]) {
-        const char *fb = "sdmc:/switch/vnrun/vnrun_switch.nro";
+        const char *fb = "sdmc:/switch/vnrun/vnrun.nro";
         if (vn_file_is_regular(fb)) snprintf(front, sizeof(front), "%s", fb);
     }
     if (!front[0]) return;
