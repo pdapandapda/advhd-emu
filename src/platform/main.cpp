@@ -78,18 +78,35 @@ static void vn_switch_return_to_frontend(const char *self_path) {
     static const int order_norm[4] = { 0, 1, 2, 3 };
     static const int order_dbg[4] = { 1, 0, 3, 2 };
     const int *ord = want_debug ? order_dbg : order_norm;
+    /* derive the parent directory cleanly (strip a trailing "/kernels");
+       never pass a path containing ".." to envSetNextLoad */
+    char parent[640];
+    parent[0] = 0;
+    if (dir[0]) {
+        size_t dl = strlen(dir);
+        const char *ks = "/kernels";
+        size_t kl = strlen(ks);
+        if (dl > kl && strcmp(dir + dl - kl, ks) == 0) {
+            size_t n = dl - kl;
+            if (n >= sizeof(parent)) n = sizeof(parent) - 1;
+            memcpy(parent, dir, n); parent[n] = 0;
+        } else {
+            const char *s2 = strrchr(dir, '/');
+            if (s2 && s2 != dir) {
+                size_t n = (size_t)(s2 - dir);
+                if (n >= sizeof(parent)) n = sizeof(parent) - 1;
+                memcpy(parent, dir, n); parent[n] = 0;
+            }
+        }
+    }
+    const char *dirs[4] = { dir, parent, "sdmc:/switch/vnrun", "sdmc:/switch" };
     char cand[800];
-    char updir[720];
     char front[800];
     front[0] = 0;
-    updir[0] = 0;
-    if (dir[0]) snprintf(updir, sizeof(updir), "%s/..", dir);
-    for (int pass = 0; pass < 3 && !front[0]; ++pass) {
-        const char *d = pass == 0 ? dir : (pass == 1 ? updir : "sdmc:/switch/vnrun");
-        if (pass == 2) d = "sdmc:/switch/vnrun";
-        if (!d || !d[0]) continue;
+    for (int d = 0; d < 4 && !front[0]; ++d) {
+        if (!dirs[d] || !dirs[d][0]) continue;
         for (int i = 0; i < 4 && !front[0]; ++i) {
-            snprintf(cand, sizeof(cand), "%s/%s", d, names[ord[i]]);
+            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], names[ord[i]]);
             if (vn_file_is_regular(cand)) { snprintf(front, sizeof(front), "%s", cand); break; }
         }
     }
