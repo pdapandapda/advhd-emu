@@ -114,7 +114,10 @@ static void sw_pad_poll(SDL_Window *win) {
         g_pad_inited = 1;
     }
     padUpdate(&g_pad_state);
-    if (!padIsConnected(&g_pad_state)) return;
+    static int conn_logged = -1;
+    int conn = padIsConnected(&g_pad_state) ? 1 : 0;
+    if (conn != conn_logged) { conn_logged = conn; fprintf(stderr, "[SW_PAD] connected=%d\n", conn); }
+    if (!conn) return;
     HidAnalogStickState L = padGetStickPos(&g_pad_state, 0);
     HidAnalogStickState R = padGetStickPos(&g_pad_state, 1);
     float lx = 0, ly = 0, rx = 0, ry = 0;
@@ -168,6 +171,110 @@ static void sw_pad_poll(SDL_Window *win) {
     }
     if (bd & HidNpadButton_Y) sw_pad_key(SDLK_LCTRL, SDL_SCANCODE_LCTRL, 1);
     if (bu & HidNpadButton_Y) sw_pad_key(SDLK_LCTRL, SDL_SCANCODE_LCTRL, 0);
+}
+static unsigned char *g_cur_rgba = nullptr;
+static int g_cur_w = 0, g_cur_h = 0, g_cur_hx = 0, g_cur_hy = 0, g_cur_state = 0;
+static SDL_Texture *g_cur_tex = nullptr;
+static SDL_Renderer *g_cur_ren = nullptr;
+static uint32_t sw_cur_u32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static int sw_cur_load(void) {
+    if (g_cur_state) return g_cur_state == 1;
+    g_cur_state = 2;
+    FILE *f = fopen("romfs:/default.cur", "rb");
+    if (!f) f = fopen("sdmc:/switch/vnrun/default.cur", "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+    if (len < 22) { fclose(f); return 0; }
+    unsigned char *d = (unsigned char *)malloc((size_t)len);
+    if (!d || fread(d, 1, (size_t)len, f) != (size_t)len) { free(d); fclose(f); return 0; }
+    fclose(f);
+    uint16_t type = (uint16_t)(d[2] | (d[3] << 8));
+    uint16_t count = (uint16_t)(d[4] | (d[5] << 8));
+    if (type != 2 || count == 0 || 6 + (size_t)count * 16 > (size_t)len) { free(d); return 0; }
+    int best = 0, bestArea = -1;
+    for (int i = 0; i < (int)count; ++i) {
+        const unsigned char *e = d + 6 + i * 16;
+        int w = e[0] ? e[0] : 256, h = e[1] ? e[1] : 256;
+        if (w * h > bestArea) { bestArea = w * h; best = i; }
+    }
+    const unsigned char *e = d + 6 + best * 16;
+    int hotX = e[4] | (e[5] << 8), hotY = e[6] | (e[7] << 8);
+    uint32_t off = sw_cur_u32(e + 12);
+    if ((size_t)off + 40 > (size_t)len) { free(d); return 0; }
+    const unsigned char *bmp = d + off;
+    int w = (int)sw_cur_u32(bmp + 4), bh = (int)sw_cur_u32(bmp + 8);
+    uint16_t bpp = (uint16_t)(bmp[14] | (bmp[15] << 8));
+    uint32_t comp = sw_cur_u32(bmp + 16);
+    if (sw_cur_u32(bmp) != 40 || comp != 0 || bpp != 32) { free(d); return 0; }
+    int h = bh / 2;
+    if (w <= 0 || h <= 0) { free(d); return 0; }
+    size_t xorBytes = (size_t)w * (size_t)h * 4;
+    size_t maskPitch = ((((size_t)w + 7) / 8) + 3) / 4 * 4;
+    size_t maskBytes = maskPitch * (size_t)h;
+    if ((size_t)off + 40 + xorBytes + maskBytes > (size_t)len) { free(d); return 0; }
+    const unsigned char *xorPix = bmp + 40, *mask = xorPix + xorBytes;
+    unsigned char *rgba = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+    if (!rgba) { free(d); return 0; }
+    for (int y = 0; y < h; ++y) {
+        int sy = h - 1 - y;
+        const unsigned char *src = xorPix + (size_t)sy * (size_t)w * 4;
+        const unsigned char *mrow = mask + (size_t)sy * maskPitch;
+        unsigned char *dst = rgba + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; ++x) {
+            unsigned char b = src[x*4], g = src[x*4+1], r = src[x*4+2], a = src[x*4+3];
+            int masked = (mrow[x >> 3] >> (7 - (x & 7))) & 1;
+            if (masked) a = 0; else if (a == 0) a = 255;
+            dst[x*4] = r; dst[x*4+1] = g; dst[x*4+2] = b; dst[x*4+3] = a;
+        }
+    }
+    free(d);
+    g_cur_rgba = rgba; g_cur_w = w; g_cur_h = h; g_cur_hx = hotX; g_cur_hy = hotY;
+    g_cur_state = 1;
+    fprintf(stderr, "[CURSOR] default.cur loaded: %dx%d hotspot=(%d,%d)\n", w, h, hotX, hotY);
+    return 1;
+}
+static void sw_pad_draw(SDL_Renderer *ren) {
+    if (!ren || !g_pad_visible) return;
+    int ow = 0, oh = 0;
+    SDL_GetRendererOutputSize(ren, &ow, &oh);
+    if (ow <= 0 || oh <= 0) return;
+    float wx = g_pad_cx * (float)(ow - 1), wy = g_pad_cy * (float)(oh - 1);
+    if (sw_cur_load()) {
+        if (!g_cur_tex || g_cur_ren != ren) {
+            if (g_cur_tex) SDL_DestroyTexture(g_cur_tex);
+            g_cur_ren = ren;
+            g_cur_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, g_cur_w, g_cur_h);
+            if (g_cur_tex) {
+                SDL_UpdateTexture(g_cur_tex, nullptr, g_cur_rgba, g_cur_w * 4);
+                SDL_SetTextureBlendMode(g_cur_tex, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(g_cur_tex, SDL_SCALEMODE_NEAREST);
+            }
+        }
+        if (g_cur_tex) {
+            float wx0 = wx - (float)g_cur_hx, wy0 = wy - (float)g_cur_hy;
+            float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+            if (SDL_RenderCoordinatesFromWindow(ren, wx0, wy0, &lx0, &ly0) &&
+                SDL_RenderCoordinatesFromWindow(ren, wx0 + g_cur_w, wy0 + g_cur_h, &lx1, &ly1)) {
+                SDL_FRect dst{lx0, ly0, lx1 - lx0, ly1 - ly0};
+                SDL_SetTextureColorMod(g_cur_tex, 255, 255, 255);
+                SDL_SetTextureAlphaMod(g_cur_tex, 255);
+                SDL_RenderTexture(ren, g_cur_tex, nullptr, &dst);
+                return;
+            }
+        }
+    }
+    float lx = 0, ly = 0, lx2 = 0, ly2 = 0;
+    if (!SDL_RenderCoordinatesFromWindow(ren, wx, wy, &lx, &ly)) return;
+    if (!SDL_RenderCoordinatesFromWindow(ren, wx + 14, wy + 14, &lx2, &ly2)) return;
+    float w = lx2 - lx, h = ly2 - ly;
+    if (w <= 0) w = 12; if (h <= 0) h = 12;
+    SDL_FRect b{lx - w * 0.75f, ly - h * 0.75f, w * 1.5f, h * 1.5f};
+    SDL_FRect f{lx - w * 0.5f, ly - h * 0.5f, w, h};
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 200); SDL_RenderFillRect(ren, &b);
+    SDL_SetRenderDrawColor(ren, 255, 255, 255, 255); SDL_RenderFillRect(ren, &f);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderRect(ren, &f);
 }
 #endif
 
@@ -5064,6 +5171,9 @@ int Host::run()
         }
 
         render();
+#ifdef __SWITCH__
+        sw_pad_draw(ren_);
+#endif
         SDL_RenderPresent(ren_);
 
         if (!opts_.shotsDir.empty() && now - lastShot_ >= opts_.shotInterval) {
